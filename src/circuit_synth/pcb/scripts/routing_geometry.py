@@ -4,12 +4,14 @@ Stdlib only, no pcbnew: unit-testable from the main environment and
 importable by the pcbnew scripts.
 
 Single traces: `dogleg` / `expand_path` turn waypoints into a 45 degree
-polyline. Differential pairs: `pair_tracks` builds both traces of a pair
-from the same kind of centre-line (`offset_path` on either side, mitred so
-the gap stays constant round every corner), `pair_vias` / `pair_via_setback`
-place the two vias of a layer change. Board coordinates throughout: mm, x
-to the right, y down, so "left of travel" is the left-hand side as seen on
-screen.
+polyline; a "direct" hop is one segment at whatever angle it comes out.
+Differential pairs: `pair_tracks` builds both traces of a pair from the
+same kind of centre-line (`offset_path` on either side, mitred so the gap
+stays constant round every corner, at any angle), `pair_vias` /
+`pair_via_setback` place the two vias of a layer change, and `zigzag` lays
+a hop out as a zig-zag off the board's axes (fibre-weave compensation).
+Board coordinates throughout: mm, x to the right, y down, so "left of
+travel" is the left-hand side as seen on screen.
 """
 
 from __future__ import annotations
@@ -27,17 +29,27 @@ def is_45(a: Point, b: Point) -> bool:
     return dx < _EPS or dy < _EPS or abs(dx - dy) < _EPS
 
 
-def dogleg(a: Point, b: Point, bend: str = "sd") -> list[Point]:
-    """Join a to b with 45 degree routing; returns the points after `a`.
+# How a hop between two waypoints is laid out (see dogleg).
+BENDS = ("sd", "ds", "direct")
 
-    Aligned points give one segment. Otherwise two: `bend="sd"` runs the
-    straight (horizontal/vertical) part first and finishes on the diagonal,
-    `bend="ds"` leaves on the diagonal and finishes straight.
+# 1 + cos(turn) of the sharpest corner offset_path mitres: 135 degrees, with
+# room for the rounding of a 45 degree polyline's points.
+_SHARPEST = 1 + math.cos(math.radians(135.5))
+
+
+def dogleg(a: Point, b: Point, bend: str = "sd") -> list[Point]:
+    """Join a to b; returns the points after `a`.
+
+    Aligned points give one segment. Otherwise two, with 45 degree
+    routing: `bend="sd"` runs the straight (horizontal/vertical) part first
+    and finishes on the diagonal, `bend="ds"` leaves on the diagonal and
+    finishes straight. `bend="direct"` is one segment from a to b at
+    whatever angle that is.
     """
-    if bend not in ("sd", "ds"):
-        raise ValueError(f"bend must be 'sd' or 'ds', not {bend!r}")
+    if bend not in BENDS:
+        raise ValueError(f"bend must be 'sd', 'ds' or 'direct', not {bend!r}")
     dx, dy = b[0] - a[0], b[1] - a[1]
-    if is_45(a, b):
+    if bend == "direct" or is_45(a, b):
         return [b]
     diag = min(abs(dx), abs(dy))
     sx, sy = math.copysign(1, dx), math.copysign(1, dy)
@@ -50,18 +62,23 @@ def dogleg(a: Point, b: Point, bend: str = "sd") -> list[Point]:
     return [(round(mid[0], 6), round(mid[1], 6)), b]
 
 
-def expand_path(points: list[Point], bends: list[str]) -> list[Point]:
-    """Expand waypoints into a 45-degree polyline.
+def expand_path(points: list[Point], bends: list) -> list[Point]:
+    """Expand waypoints into a polyline (45 degree routing unless a hop
+    says otherwise).
 
-    `bends[i]` is the dogleg mode for the hop from `points[i]` to
-    `points[i + 1]`. Zero-length hops are dropped and collinear points
-    merged.
+    `bends[i]` is how the hop from `points[i]` to `points[i + 1]` is laid
+    out: a dogleg mode (BENDS), or the hop's own polyline, as the list of
+    its points after `points[i]` that ends on `points[i + 1]` (a zig-zag).
+    Zero-length hops are dropped and collinear points merged.
     """
     if len(bends) != len(points) - 1:
         raise ValueError("need one bend mode per hop")
     out: list[Point] = [points[0]]
     for nxt, bend in zip(points[1:], bends):
-        for p in dogleg(out[-1], nxt, bend):
+        hop = dogleg(out[-1], nxt, bend) if isinstance(bend, str) else list(bend)
+        if math.dist(hop[-1], nxt) > _EPS:
+            raise ValueError(f"the polyline of the hop to {nxt} ends on {hop[-1]}")
+        for p in hop:
             if math.dist(p, out[-1]) < _EPS:
                 continue
             if len(out) >= 2 and _collinear(out[-2], out[-1], p):
@@ -104,14 +121,17 @@ def offset_path(points: list[Point], offset: float) -> list[Point]:
     """The polyline parallel to `points`, `offset` mm to the left of travel
     (negative: to the right).
 
-    Corners are mitred: each vertex moves to the intersection of the two
-    shifted segments, so the spacing to the original is `offset` along
-    every segment. The trace on the outside of a bend comes out longer and
-    the one on the inside shorter, by `offset * tan(turn / 2)` per adjacent
-    segment (0.414 x offset for a 45 degree bend).
+    Corners are mitred, whatever the angle of the turn: each vertex moves
+    to the intersection of the two shifted segments, so the spacing to the
+    original is `offset` along every segment. The trace on the outside of
+    a bend comes out longer and the one on the inside shorter, by `offset *
+    tan(turn / 2)` per adjacent segment (0.414 x offset for a 45 degree
+    bend, 0.213 x for the 24 degree bend of a 12 degree zig-zag).
 
-    Raises ValueError when the path doubles back on itself or a segment is
-    too short to hold its corners at this offset.
+    Raises ValueError when the path doubles back on itself, turns by more
+    than 135 degrees at one corner (the sharpest turn 45 degree routing
+    makes; a mitre beyond it is a spike), or a segment is too short to hold
+    its corners at this offset.
     """
     if len(points) < 2:
         raise ValueError("a path needs at least two points")
@@ -123,6 +143,9 @@ def offset_path(points: list[Point], offset: float) -> list[Point]:
         k = 1 + n1[0] * n2[0] + n1[1] * n2[1]
         if k < _EPS:
             raise ValueError(f"path doubles back on itself at {p}")
+        if k < _SHARPEST:
+            turn = math.degrees(math.acos(max(-1.0, min(1.0, k - 1))))
+            raise ValueError(f"path turns {turn:.1f} degrees at {p}; a corner can be mitred up to 135 degrees")
         out.append((p[0] + offset * (n1[0] + n2[0]) / k, p[1] + offset * (n1[1] + n2[1]) / k))
     for (a, b), (oa, ob) in zip(zip(points, points[1:]), zip(out, out[1:])):
         along = (ob[0] - oa[0]) * (b[0] - a[0]) + (ob[1] - oa[1]) * (b[1] - a[1])
@@ -203,6 +226,76 @@ def pair_vias(at: Point, along: Point, via_pitch: float, p_side: int) -> tuple[P
     nx, ny = along[1], -along[0]
     half = p_side * via_pitch / 2
     return (at[0] + half * nx, at[1] + half * ny), (at[0] - half * nx, at[1] - half * ny)
+
+
+def zigzag(
+    a: Point, b: Point, angle: float = 12.0, half_width: float = 0.5, period: float | None = None,
+    first: str = "left",
+) -> tuple[list[Point], int, float, float]:
+    """The hop a->b laid out so that no part of it runs along the glass
+    weave of the laminate, which lies along the board's x and y axes:
+    (polyline from exactly a to exactly b, number of periods, the period in
+    mm, how far the polyline moves from the line a-b in mm).
+
+    A hop that is itself `angle` degrees or more off both axes is returned
+    as the one segment it is, with 0 periods. Any other is a zig-zag about
+    the line a-b: its legs run at exactly +`angle` and -`angle` to the
+    board axis the hop is nearest to, so they are `angle` off that axis and
+    more off the other. It starts and ends on the line with half a leg and
+    swings the same distance to either side in between, `first` ("left" or
+    "right" of travel) being the side it goes to first.
+
+    `half_width` is the room either side of the line a-b: the polyline
+    (a pair's centre-line) moves no further from it. `period` is the
+    longest period wanted, measured along the axis: one swing to each side.
+    The zig-zag is the fewest whole periods that respect both, all the same
+    length, so that it ends on `b`: the period is the hop's extent along
+    the axis divided by a whole number, and equals `period` when that
+    divides the hop. Without `period` the period is what `half_width`
+    allows: 4 x half_width / tan(angle) for a hop along an axis.
+
+    A whole number of periods means as many bends one way as the other, the
+    same at each end: a pair's two traces come out the same length when the
+    hops before and after are in line with each other.
+
+    Raises ValueError for an angle outside (0, 45] degrees.
+    """
+    if first not in ("left", "right"):
+        raise ValueError(f"first must be 'left' or 'right', not {first!r}")
+    if not 0 < angle <= 45:
+        raise ValueError(f"a zig-zag angle is over 0 and at most 45 degrees, not {angle:g}")
+    if half_width <= 0 or (period is not None and period <= 0):
+        raise ValueError("half-width and period must be positive")
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    if math.hypot(dx, dy) < _EPS:
+        raise ValueError(f"no direction between coincident points {a} and {b}")
+    # (u, v): mm along the board axis the hop is nearest to, in the direction
+    # of travel, and mm to the left of it.
+    ex, ey = (math.copysign(1.0, dx), 0.0) if abs(dx) >= abs(dy) else (0.0, math.copysign(1.0, dy))
+    nx, ny = ey, -ex
+    along, across = dx * ex + dy * ey, dx * nx + dy * ny
+    slope, line = math.tan(math.radians(angle)), across / along
+    if abs(line) >= slope - 1e-9:
+        return [a, b], 0, 0.0, 0.0
+    # A tooth leaves the line a-b on a leg of one slope and returns on the
+    # other, over `base` mm of u. Per mm of base, a tooth to the left rises
+    # for `rise` mm of u, one to the right falls for `fall`, and either
+    # ends up `reach` mm from the line (measured square to it).
+    rise, fall = (slope + line) / (2 * slope), (slope - line) / (2 * slope)
+    reach = (slope - line) * rise / math.hypot(1.0, line)
+    base = min(half_width / reach, period / 2 if period is not None else math.inf)
+    count = max(1, math.ceil(along / (2 * base) - 1e-9))
+    base = along / (2 * count)
+    points = [a]
+    for tooth in range(2 * count):
+        u = tooth * base
+        if (tooth % 2 == 0) == (first == "left"):
+            u, v = u + rise * base, line * u + slope * rise * base
+        else:
+            u, v = u + fall * base, line * u - slope * fall * base
+        points.append((a[0] + u * ex + v * nx, a[1] + u * ey + v * ny))
+    points.append(b)
+    return points, count, 2 * base, reach * base
 
 
 def via_span(kind: str, layers: list[str], from_layer: str, to_layer: str) -> tuple[str, str]:
@@ -323,8 +416,18 @@ def meander(
     return _to_board(_cut_corners(square, min(cut, height / 2)), a, b), count, height
 
 
+def skew_capacity(length: float, amplitude: float, top: float, spacing: float | None = None) -> float:
+    """The most length (mm) skew_bumps can add on a straight trace segment
+    of `length` mm with bumps up to `amplitude` high: as many full-height
+    bumps as fit, or one more of them at the height that still fits,
+    whichever adds more."""
+    step = top + (top if spacing is None else spacing)
+    fit = (length + _EPS) / (2 * amplitude + step)
+    return 2 * (_SQRT2 - 1) * max(math.floor(fit) * amplitude, (length - math.ceil(fit) * step) / 2, 0.0)
+
+
 def skew_bumps(
-    a: Point, b: Point, extra: float, amplitude: float, top: float, side: str
+    a: Point, b: Point, extra: float, amplitude: float, top: float, side: str, spacing: float | None = None
 ) -> tuple[list[Point], int, float]:
     """Small bumps on the straight trace segment a->b, for the shorter trace
     of a differential pair: (polyline from a to b that is `extra` mm longer
@@ -335,8 +438,9 @@ def skew_bumps(
     of travel (the caller picks the side away from the other trace). It
     adds 0.83 x its height. The fewest bumps that keep the height within
     `amplitude` are used, all the same height, sized so the added length is
-    exact, with `top` mm of plain trace between two and at least half that
-    at either end, in the middle of the segment.
+    exact, with `spacing` mm of plain trace between two (`top` when not
+    given) and at least half that at either end, in the middle of the
+    segment. All of it is laid out along a->b, at whatever angle that is.
 
     Raises ValueError when the segment is too short for them.
     """
@@ -350,15 +454,16 @@ def skew_bumps(
     count = math.ceil(extra / (per_bump * amplitude) - 1e-9)
     height = extra / (per_bump * count)
     length = math.dist(a, b)
-    need = count * (2 * height + 2 * top)
+    between = top if spacing is None else spacing
+    need = count * (2 * height + (top + between))
     if need > length + _EPS:
         raise ValueError(f"{count} bump(s) of {height:.3f}mm need {need:.3f}mm; the segment has {length:.3f}mm")
-    u = (length - need + top) / 2
+    u = (length - need + between) / 2
     out = height if side == "left" else -height
     local: list[Point] = [(0.0, 0.0)]
     for _ in range(count):
         local += [(u, 0.0), (u + height, out), (u + height + top, out), (u + 2 * height + top, 0.0)]
-        u += 2 * height + 2 * top
+        u += 2 * height + (top + between)
     local.append((length, 0.0))
     return _to_board(local, a, b), count, height
 

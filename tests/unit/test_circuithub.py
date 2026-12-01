@@ -125,6 +125,11 @@ def oauth_http() -> FakeHTTP:
     return http
 
 
+def test_default_scope_is_engineering():
+    # Engineering = read + design + issues; a narrower scope offers only Read only
+    assert set(ch.DEFAULT_SCOPE.split()) == {"read", "design", "issues"}
+
+
 def test_pkce_challenge_is_s256_of_verifier():
     verifier, challenge = ch.pkce_pair()
     assert 43 <= len(verifier) <= 128

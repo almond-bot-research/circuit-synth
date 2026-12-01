@@ -390,8 +390,9 @@ def _layout(project_dir: str) -> Path:
 
 
 @circuithub.command("login")
-@click.option("--scope", default="read design", show_default=True,
-              help="Space-separated CircuitHub scopes (read, design, issues, ordering, billing).")
+@click.option("--scope", default="read design issues", show_default=True,
+              help="Space-separated CircuitHub scopes; the sign-in page offers only access levels "
+                   "within them (read = Read only, read design issues = Engineering).")
 @click.option("--port", default=8765, show_default=True, help="Loopback port for the redirect.")
 @click.option("--no-listen", is_flag=True, help="Only print the URL; finish with --finish.")
 @click.option("--timeout", default=300, show_default=True, help="Seconds to wait for the redirect.")

@@ -62,7 +62,10 @@ TOKEN_FILE = STATE_DIR / "circuithub.json"
 LOCK_FILE = STATE_DIR / "circuithub.lock"
 PROJECT_FILE = "circuithub.json"
 
-DEFAULT_SCOPE = "read design"
+# The sign-in page offers only the access levels whose scopes all fall inside
+# the requested scope: "read design issues" is exactly Engineering (uploads,
+# BOM edits, quotes). "read design" alone offers only Read only.
+DEFAULT_SCOPE = "read design issues"
 CLIENT_NAME = "circuit-synth"
 REDIRECT_PATH = "/callback"
 DEFAULT_PORT = 8765
@@ -249,9 +252,8 @@ def finish_login(callback_url: str, http: requests.Session | None = None) -> dic
     if missing:
         print(
             f"warning: CircuitHub granted '{data['scope']}' without '{' '.join(sorted(missing))}' "
-            "; uploads and quotes need 'design'. Raise this connection's access level at "
-            "circuithub.com under Settings > Connected apps (circuit-synth), or revoke it there "
-            "and run `cs circuithub login` again choosing Engineering or Full access"
+            "; uploads and quotes need 'design'. Sign in again with `cs circuithub login` "
+            "(default scope: Engineering) and choose Engineering on the sign-in page"
         )
     return data
 

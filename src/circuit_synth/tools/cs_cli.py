@@ -13,6 +13,7 @@ writing ad-hoc scripts:
   cs pcb pads|drc|render ...           inspect a board without opening pcbnew
   cs bom export ...                    write the BOM CSV
   cs bom verify ...                    check sourcing and stock against DigiKey/Mouser
+  cs circuithub login|upload|quote ... CircuitHub fab + assembly: upload, BOM, quotes
   cs parts search|detail|datasheet     pick parts from live distributor data
   cs parts import <LCSC_ID>            onboard a part (symbol/footprint/3D/datasheet)
   cs parts model <part_dir> --from ... install a manufacturer 3D model into a part
@@ -363,6 +364,205 @@ def sim_csrc() -> None:
     from circuit_synth.fwsim import CSRC_DIR
 
     click.echo(str(CSRC_DIR))
+
+
+# --------------------------------------------------------------- circuithub
+
+@cli.group()
+def circuithub() -> None:
+    """CircuitHub fabrication + assembly (api.circuithub.com).
+
+    Sign in once with `login`; `upload` sends a layout's fab package as a
+    project (first time) or a new revision, `quote` prices it. The layout's
+    circuithub.json records the project; commit it. Orders are placed from
+    the checkout link each quote offer prints.
+    """
+
+
+def _hub():
+    from circuit_synth.manufacturing.circuithub import CircuitHub
+
+    return CircuitHub()
+
+
+def _layout(project_dir: str) -> Path:
+    return Path(project_dir).resolve()
+
+
+@circuithub.command("login")
+@click.option("--scope", default="read design", show_default=True,
+              help="Space-separated CircuitHub scopes (read, design, issues, ordering, billing).")
+@click.option("--port", default=8765, show_default=True, help="Loopback port for the redirect.")
+@click.option("--no-listen", is_flag=True, help="Only print the URL; finish with --finish.")
+@click.option("--timeout", default=300, show_default=True, help="Seconds to wait for the redirect.")
+@click.option("--finish", "finish_url", default="", help="Complete sign-in from the redirect URL the browser landed on.")
+def circuithub_login(scope: str, port: int, no_listen: bool, timeout: int, finish_url: str) -> None:
+    """Sign in to CircuitHub (OAuth in the browser; tokens in ~/.circuit_synth)."""
+    from circuit_synth.manufacturing import circuithub as ch
+
+    if finish_url:
+        data = ch.finish_login(finish_url)
+    elif not ch.login_flow(scope, port, listen=not no_listen, timeout=timeout):
+        sys.exit(0 if no_listen else 1)
+    else:
+        data = ch._read_tokens()
+    workspaces = ch.CircuitHub().get("/v1/workspaces").get("workspaces") or []
+    click.echo(f"signed in (scope: {data.get('scope')}); workspaces: "
+               + ", ".join(w["slug"] for w in workspaces))
+
+
+@circuithub.command("logout")
+def circuithub_logout() -> None:
+    """Revoke the CircuitHub sign-in and delete the stored tokens."""
+    from circuit_synth.manufacturing.circuithub import logout
+
+    click.echo("signed out" + ("" if logout() else " (local tokens removed; revoke not confirmed)"))
+
+
+@circuithub.command("token")
+def circuithub_token() -> None:
+    """Print a current access token (for curl against api.circuithub.com)."""
+    click.echo(_hub().token())
+
+
+@circuithub.command("workspaces")
+def circuithub_workspaces() -> None:
+    """List the CircuitHub workspaces this sign-in can use."""
+    for w in _hub().get("/v1/workspaces").get("workspaces") or []:
+        click.echo(f"{w['slug']:24} {w['name']}")
+
+
+@circuithub.command("upload")
+@click.argument("project_dir", type=click.Path(exists=True, file_okay=False))
+@click.argument("build_name")
+@click.option("--workspace", default="", help="Workspace slug (first upload; recorded after).")
+@click.option("--export-classification", "classification", default="",
+              type=click.Choice(["", "NotExportControlled", "EAR99", "ECCN"]),
+              help="Decided by the person responsible for the design (first upload; recorded after).")
+@click.option("--eccn", default="", help="ECCN, with --export-classification ECCN.")
+@click.option("--name", default="", help="Project name (first upload; default: the design dir name).")
+@click.option("--source", default="ipc2581", show_default=True, type=click.Choice(["ipc2581", "kicad"]),
+              help="ipc2581: fab/<build>.xml; kicad: the .kicad_pro/.kicad_pcb/.kicad_sch sources.")
+@click.option("--fabrication-source", default="",
+              type=click.Choice(["", "FabricationFromEdaData", "FabricationFromUserGerbers"]),
+              help="Only when CircuitHub asks which data to fabricate from.")
+def circuithub_upload(project_dir: str, build_name: str, workspace: str, classification: str, eccn: str,
+                      name: str, source: str, fabrication_source: str) -> None:
+    """Upload the build as a CircuitHub project, or a new revision of it.
+
+    Sends the current fab package (run `cs pcb fab` first; a stale one is
+    refused) with a BOM CSV in CircuitHub's column names, waits for the
+    import, then marks DNP and no-MPN placements not fitted, applies the
+    board settings in <project_dir>/circuithub.json (ENIG by default), and
+    reports BOM lines CircuitHub could not resolve.
+    """
+    from circuit_synth.manufacturing import circuithub as ch
+
+    layout = _layout(project_dir)
+    hub = _hub()
+    result = ch.upload(
+        hub, layout, build_name, workspace=workspace,
+        classification=ch.classification_body(classification, eccn) if classification else None,
+        name=name, source=source, fabrication_source=fabrication_source,
+    )
+    click.echo(f"  revision {result.revision_number} imported: {result.web_url}")
+    for a in result.assumptions:
+        click.echo(f"  assumption: {a if isinstance(a, str) else json.dumps(a)}")
+    ch.sync_dnp(hub, result.project_id, ch.wanted_dnp(layout, build_name))
+    board = ch.apply_board(hub, result.revision_id, ch.load_project(layout).get("board") or {})
+    for line in ch.board_summary(board):
+        click.echo(line)
+    _, lines = ch.bom_report(hub, result.project_id)
+    for line in lines:
+        click.echo(line)
+    click.echo(f"  recorded in {layout / ch.PROJECT_FILE}")
+
+
+@circuithub.command("status")
+@click.argument("project_dir", type=click.Path(exists=True, file_okay=False))
+@click.argument("build_name")
+def circuithub_status(project_dir: str, build_name: str) -> None:
+    """Import status, board settings and unresolved BOM lines of the latest upload."""
+    from circuit_synth.manufacturing import circuithub as ch
+
+    layout = _layout(project_dir)
+    hub = _hub()
+    project, rev = ch.current_revision(layout, build_name)
+    status = hub.get(f"/v1/projects/{project['projectId']}/status")
+    click.echo(f"{project.get('projectName')} revision {rev['number']}: {status.get('status')}  {project.get('webUrl', '')}")
+    for line in ch.board_summary(hub.get(f"/v1/revisions/{rev['revisionId']}/board")):
+        click.echo(line)
+    _, lines = ch.bom_report(hub, project["projectId"])
+    for line in lines:
+        click.echo(line)
+
+
+@circuithub.command("board")
+@click.argument("project_dir", type=click.Path(exists=True, file_okay=False))
+@click.argument("build_name")
+def circuithub_board(project_dir: str, build_name: str) -> None:
+    """Re-apply the board settings recorded in <project_dir>/circuithub.json.
+
+    Edit its "board" object (PATCH field names from CircuitHub's board
+    guide, e.g. surfaceFinish, boardThickness, soldermaskColor,
+    fabricationOrigin) and run this; changing settings supersedes quotes.
+    """
+    from circuit_synth.manufacturing import circuithub as ch
+
+    layout = _layout(project_dir)
+    project, rev = ch.current_revision(layout, build_name)
+    board = ch.apply_board(_hub(), rev["revisionId"], project.get("board") or {})
+    for line in ch.board_summary(board):
+        click.echo(line)
+
+
+@circuithub.command("resolve")
+@click.argument("project_dir", type=click.Path(exists=True, file_okay=False))
+@click.argument("build_name")
+@click.option("--dry-run", is_flag=True, help="Show the choices without making them.")
+def circuithub_resolve(project_dir: str, build_name: str, dry_run: bool) -> None:
+    """Choose CircuitHub parts for unresolved BOM lines by the design's MPN.
+
+    Only an exact MPN match from the same manufacturer is chosen; the rest
+    are listed to pick by hand (circuithub.com, or PUT /v1/bom/<line>/part).
+    """
+    from circuit_synth.manufacturing import circuithub as ch
+
+    layout = _layout(project_dir)
+    project, _ = ch.current_revision(layout, build_name)
+    left = ch.resolve_bom(_hub(), project["projectId"], ch.our_parts(layout, build_name), dry_run=dry_run)
+    sys.exit(1 if left else 0)
+
+
+@circuithub.command("quote")
+@click.argument("project_dir", type=click.Path(exists=True, file_okay=False))
+@click.argument("build_name")
+@click.option("--qty", "quantities", multiple=True, type=click.IntRange(1, 10000), required=True,
+              help="Board quantity (repeatable); quote what you plan to order.")
+@click.option("--csv", "csv_out", default="", type=click.Path(dir_okay=False), help="Also write the offers here.")
+def circuithub_quote(project_dir: str, build_name: str, quantities: tuple[int, ...], csv_out: str) -> None:
+    """Quote the latest uploaded revision; print offers, blockers and checkout links.
+
+    A quote can take a few minutes. Quotes expire after an hour (or at the
+    day's order cutoff). To order, open the chosen offer's checkout link.
+    """
+    from circuit_synth.manufacturing import circuithub as ch
+
+    layout = _layout(project_dir)
+    hub = _hub()
+    project, rev = ch.current_revision(layout, build_name)
+    bom = hub.get(f"/v1/projects/{project['projectId']}/bom")
+    quotes = []
+    for qty in quantities:
+        click.echo(f"quoting {qty} ...")
+        quote = hub.post("/v1/quotes", {"revisionId": rev["revisionId"], "quantity": qty}, timeout=330)
+        quotes.append(quote)
+        for line in ch.quote_report(quote, bom):
+            click.echo(line)
+    if csv_out:
+        ch.write_quotes_csv(quotes, Path(csv_out))
+        click.echo(f"offers -> {csv_out}")
+    sys.exit(0 if all(q.get("orderable") for q in quotes) else 1)
 
 
 # -------------------------------------------------------------------- parts

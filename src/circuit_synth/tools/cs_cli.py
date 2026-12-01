@@ -11,6 +11,7 @@ writing ad-hoc scripts:
   cs pcb fab ...                       export the fabrication and assembly package
   cs pcb route ...                     apply a hand-written routing.py (not an autorouter)
   cs pcb pads|drc|render ...           inspect a board without opening pcbnew
+  cs pcb weave ...                     fibre-weave check: what the fast pairs still run along the board's axes
   cs bom export ...                    write the BOM CSV
   cs bom verify ...                    check sourcing and stock against DigiKey/Mouser
   cs circuithub login|upload|quote ... CircuitHub fab + assembly: upload, BOM, quotes
@@ -204,9 +205,12 @@ def pcb_route(project_dir: str, build_name: str, routing: str | None, no_fill: b
     """Apply a hand-written routing file (tracks, vias, zones) to the board.
 
     Not an autorouter: routing.py defines route(r) and lists every trace
-    as waypoints (pads or coordinates, joined with 45 degree doglegs),
-    on any of the board's copper layers ("via:In7.Cu" changes layer), and
-    differential pairs as one centre-line (r.pair). Widths, pair gaps and
+    as waypoints (pads or coordinates, joined with 45 degree doglegs, or
+    after "direct" with one segment at any angle), on any of the board's
+    copper layers ("via:In7.Cu" changes layer), and differential pairs as
+    one centre-line (r.pair), with "zigzag" before a waypoint for a hop
+    laid out 12 degrees off the board's axes (fibre weave; see
+    cs pcb weave). Widths, pair gaps and
     via sizes come from the net's class when the design declares its own
     net classes. The copper it creates lives in one board group,
     `routing`, which is rebuilt on every run; everything else on the
@@ -257,6 +261,63 @@ def pcb_drc(project_dir: str, build_name: str, all_severities: bool, limit: int)
     if all_severities:
         args.append("--all")
     _pcb_script("board_inspect.py", args)
+
+
+@pcb.command("weave")
+@click.argument("project_dir", type=click.Path(exists=True, file_okay=False))
+@click.argument("build_name")
+@click.option("--net", "nets", multiple=True, metavar="PATTERN",
+              help="Check the nets matching PATTERN, e.g. 'PEX_*' (repeatable).")
+@click.option("--class", "classes", multiple=True, metavar="NAME",
+              help="Check the nets in this net class, e.g. DIFF_85R (repeatable; * and ? allowed).")
+@click.option("--angle", type=float, default=None,
+              help="Track less than this many degrees off the x or y axis is on the weave [default: 10].")
+@click.option("--max-run", type=float, default=None,
+              help="Longest on-weave run allowed, mm [default: 5].")
+@click.option("--max-total", type=float, default=None,
+              help="Most on-weave track allowed per net, mm [default: 10].")
+@click.option("--breakout", type=float, default=None,
+              help="Track within this many mm of the net's own pads is breakout: reported, not counted "
+              "[default: 6.5].")
+@click.option("--exclude", "boxes", multiple=True, metavar="x0,y0,x1,y1",
+              help="Track inside this box (board mm) is reported and not counted, e.g. a tuning section "
+              "(repeatable).")
+@click.option("--json", "json_path", type=click.Path(dir_okay=False), default=None,
+              help="Also write the report as JSON here.")
+def pcb_weave(project_dir: str, build_name: str, nets: tuple[str, ...], classes: tuple[str, ...],
+              angle: float | None, max_run: float | None, max_total: float | None, breakout: float | None,
+              boxes: tuple[str, ...], json_path: str | None) -> None:
+    """Fibre-weave check: how much of each fast net runs along the board's axes.
+
+    The glass weave of the laminate lies along x and y; a pair routed along
+    an axis picks up intra-pair skew from it. The module makers' design
+    guides ask for zig-zag routing instead, 10 degrees or more off the
+    axes (NVIDIA: mandatory for PCIe Gen4). cs pcb route lays that out for
+    a pair hop marked "zigzag"; this checks the finished board.
+
+    Per net: total track length, the length less than --angle off an axis
+    (on the weave), the longest such run joined end to end on one layer,
+    and FAIL when the run is over --max-run or the on-weave length over
+    --max-total. Track near the net's own pads (--breakout) and inside an
+    --exclude box is listed in columns of its own and not counted.
+    Without --net / --class every routed differential pair (..._P / ..._N,
+    ...+ / ...-) is checked. Exits 1 when a net fails.
+    See circuit_synth/pcb/scripts/weave_check.py.
+    """
+    args = [str(Path(project_dir).resolve()), build_name]
+    for pattern in nets:
+        args += ["--net", pattern]
+    for name in classes:
+        args += ["--class", name]
+    for flag, value in (("--angle", angle), ("--max-run", max_run), ("--max-total", max_total),
+                        ("--breakout", breakout)):
+        if value is not None:
+            args += [flag, str(value)]
+    for box in boxes:
+        args += ["--exclude", box]
+    if json_path:
+        args += ["--json", str(Path(json_path).resolve())]
+    _pcb_script("weave_check.py", args)
 
 
 @pcb.command("render")

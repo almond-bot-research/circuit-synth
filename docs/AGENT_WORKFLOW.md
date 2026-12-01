@@ -15,6 +15,7 @@ cs pcb compare <ref.kicad_pcb> <project_dir> <build> <map.json>
 cs pcb extract-footprints <board> ref=out_dir:name ...
 cs pcb route <project_dir> <build> [--lengths PATTERN]   # apply routing.py (hand-planned, below)
 cs pcb pads|drc|render <project_dir> <build> ...  # pad positions, DRC with coordinates, a picture
+cs pcb weave <project_dir> <build> [--net PATTERN] [--class NAME]   # fibre-weave check of the fast pairs (below)
 cs pcb fab <project_dir> <build> [--zip PATH] [--package DIR]   # fab + assembly package (below)
 cs kicad-py <script> [args]                      # escape hatch: run under pcbnew Python
 cs setup-kicad                                   # register ${CIRCUIT_SYNTH_LIB} in KiCad
@@ -240,7 +241,7 @@ def route(r):
 
 | Call | What it makes |
 |---|---|
-| `r.route(net, *items, layer="F.Cu", width=None, via=None, length=None)` | one trace through waypoints, joined with 45 degree doglegs |
+| `r.route(net, *items, layer="F.Cu", width=None, via=None, length=None)` | one trace through waypoints, joined with 45 degree doglegs (or straight, after `"direct"`) |
 | `r.pair((p_net, n_net), *items, layer="F.Cu", width=None, gap=None, via=None, via_gap=None, p=None, skew=None, length=None)` | both traces of a differential pair along one centre-line; returns the lengths and skew |
 | `r.track(net, points, layer="F.Cu", width=None)` | an exact polyline, no dogleg expansion |
 | `r.via(net, at, size=None, drill=None)` | one via |
@@ -258,6 +259,11 @@ Items of `route`:
 - `"sd"` / `"ds"` before a waypoint: how the hop to it bends when the two
   points are not aligned. `"sd"` (the default) runs straight first and
   finishes on the diagonal, `"ds"` the other way round.
+- `"direct"` before a waypoint: the hop to it is one segment, at whatever
+  angle the two points make. Like `"sd"` and `"ds"` it holds for the hops
+  that follow until another of the three is given. A segment off the 45
+  degree angles that was not asked for this way (an `r.track` polyline)
+  still gets its `note:` in the output.
 - `"via:<layer>"`: drop a via at the current point and continue on that
   layer, e.g. `"via:In7.Cu"`. A bare `"via"` swaps F.Cu and B.Cu.
 - A layer name on its own: continue on that layer without a via (to start
@@ -276,6 +282,14 @@ pair's centre-line and the same tokens. The two traces run `width + gap`
 apart centre to centre, with mitred corners, so the gap holds round every
 bend and the trace on the outside of a bend is the longer one.
 
+- Any angle: after `"direct"` a hop of the centre-line is one segment at
+  the angle its two waypoints make, and the corner at each end is mitred
+  like a 45 degree one: both traces stay parallel at the pair's gap, they
+  meet their neighbours in one point each, and the lengths the run prints
+  are those of the copper. A turn of up to 135 degrees can be mitred; a
+  sharper one is a routing error (`path turns 168.7 degrees at (30.0,
+  10.0); a corner can be mitred up to 135 degrees`). `"zigzag"` before a
+  waypoint lays the hop out off the board's axes (Zig-zag routing, below).
 - Pads: a `(P pad, N pad)` tuple as the first and/or last item. The pair is
   coupled from the first centre-line waypoint to the last; each pad is
   joined to its trace's end of that section by a dogleg in the bend mode in
@@ -352,7 +366,8 @@ the same numbers inside a routing file, e.g. to check a link budget.
 Length matching is planned like the rest: the routing file names the
 segment, the tool sizes what goes on it and prints what it did. A marker
 between two waypoints names the hop from one to the other, which has to be
-one straight segment (horizontal, vertical or 45 degrees).
+one straight segment (horizontal, vertical or 45 degrees, or a `"direct"`
+hop at any angle) or a zig-zag (Zig-zag routing, below).
 
 ```python
 def route(r):
@@ -389,7 +404,8 @@ def route(r):
   bump leaves on a 45 degree diagonal away from the other trace, runs 3 x
   the trace width and comes back. It is at most the pair's gap high, so the
   gap at most doubles there; `"skew:<mm>"` sets another limit. Bumps are
-  3 x the trace width apart. With several `"skew"` hops each takes out the
+  3 x the trace width apart; `r.skew_spacing` (default 1) multiplies that.
+  With several `"skew"` hops each takes out the
   mismatch built up by the end of its segment (the start pads' lengths
   included) and the last one the rest, so the bumps can sit next to the
   bends or pins that cause the mismatch. A pair that is within `skew`
@@ -428,6 +444,232 @@ def route(r):
   meet it on.
 - The tool does not look for room: an amplitude that runs the meander into
   other copper shows up in `cs pcb drc`, as for any other trace.
+
+### Zig-zag routing: `"zigzag"`
+
+The glass cloth of the laminate lies along the board's x and y axes. A
+trace routed along an axis can stay over one glass bundle for its whole
+length while its partner stays over the resin beside it; the two then see
+different dielectric constants and the pair picks up skew that length
+matching does not remove. NVIDIA's Jetson design guides ask for zig-zag
+routing against it. Jetson AGX Orin Series Design Guide (DG-10653-001
+v1.7), Table 7-19, PCIe routing requirements up to Gen4, "Fiber-weave
+effect (Only required for GEN4)": "Use zig-zag route instead of straight to
+minimize skew, this is a mandatory for PCIe gen4 design". The Orin NX and
+Orin Nano guide (DG-10931-001 v1.5) has the same row in its PCIe table.
+Neither PCIe table gives an angle. The angle is in the AGX Orin guide's
+MGBE routing requirements, Table 7-25, "Fiber-weave compensation":
+"Zig-zag should be used instead of straight routing. The angle (α) of the
+zig-zag routing should be higher than or equal to 10 degrees." This tool
+takes those 10 degrees as the least angle of any zig-zag.
+
+`"zigzag"` before a waypoint of an `r.pair` lays the hop to that waypoint
+out as a zig-zag:
+
+```python
+def route(r):
+    a = r.pair(("A_P", "A_N"), ("J1.1", "J1.2"), (11, 10), (12, 10), "zigzag:0.3", (23, 10), (24, 10),
+               "via:In2.Cu", (25, 10), "zigzag", (55, 10), (56, 10), "via:F.Cu", (57, 10),
+               "zigzag:0.3", (68, 10), (69, 10), ("U1.1", "U1.2"), skew=0.02)
+    r.pair(("B_P", "B_N"), ("J1.3", "J1.4"), (11, 20), (13, 20), "via:B.Cu", (15, 20),
+           "zigzag:right:0.5:6", "meander:left:0.8", (63, 20), (65, 20), "via:F.Cu", (67, 20), (69, 20),
+           ("U1.3", "U1.4"), skew=0.02, length=a.length + 3.0)
+```
+
+```
+  pairs (mm; skew = P - N):
+    A_P / A_N: P 62.459, N 62.459, skew -0.000, 2 via pair(s)
+    B_P / B_N: P 65.459, N 65.459, skew -0.000, 2 via pair(s)
+  zig-zag (mm):
+    A_P / A_N: F.Cu (12.0, 10.0)->(23.0, 10.0): 2 period(s) of 5.500, 0.292 either side, legs 12 degrees off the axis
+    A_P / A_N: In2.Cu (25.0, 10.0)->(55.0, 10.0): 4 period(s) of 7.500, 0.399 either side, legs 12 degrees off the axis
+    A_P / A_N: F.Cu (57.0, 10.0)->(68.0, 10.0): 2 period(s) of 5.500, 0.292 either side, legs 12 degrees off the axis
+    B_P / B_N: B.Cu (15.0, 20.0)->(63.0, 20.0): 8 period(s) of 6.000, 0.319 either side, legs 12 degrees off the axis
+  tuning (mm):
+    A_P / A_N: skew -0.000 -> -0.000 (allowed 0.02): nothing to add
+    B_P / B_N: skew +0.000 -> -0.000 (allowed 0.02): nothing to add
+    B_P / B_N: length 63.335 -> 65.459: 1 meander(s) of 0.800 (left), B.Cu (16.5, 20.319)->(19.5, 19.681); 1 meander(s) of 0.800 (left), B.Cu (19.5, 19.681)->(22.5, 20.319); 1 meander(s) of 0.258 (left), B.Cu (22.5, 20.319)->(25.5, 19.681)
+```
+
+- The legs run at `r.zigzag_angle` degrees (default 12) to the board axis
+  the hop is nearest to, one way and then the other, so every leg is that
+  far off one axis and further off the other. Below 10 degrees is a
+  routing error (`r.zigzag_angle is 8; a zig-zag leg has to be 10 degrees
+  or more off the board's axes`); the most is 45.
+- The zig-zag starts exactly on the hop's first waypoint and ends exactly
+  on its second, with half a leg at each end and whole legs in between,
+  and swings the same distance to either side of the straight line between
+  the two. A hop that is not along an axis gets legs of two lengths, still
+  at the angle to the axis; a hop that is the angle or more off both axes
+  already is laid as one segment (`one segment, 14.0 degrees off the axes
+  as it is`).
+- `"zigzag:<half-width mm>"` is how far the pair's centre-line may move
+  from that line (default `r.zigzag_half_width`, 0.5); the copper of the
+  outer trace reaches about half the pair's pitch and half a trace width
+  further. The guide gives the angle and no swing. Each trace crosses the
+  weave by twice the half-width, so a swing well under the pitch of the
+  laminate's glass bundles averages little whatever its angle, and
+  `cs pcb weave` measures the angle only: take the half-width from the
+  laminate where the room allows.
+  `"zigzag:<half-width mm>:<period mm>"` also gives the longest
+  period, one swing each way, measured along the axis (default
+  `r.zigzag_period`, `None`: as long as the half-width allows, which is
+  4 x half-width / tan(angle), 9.4mm for 0.5mm at 12 degrees). The hop
+  gets the fewest whole periods that keep within both, all the same
+  length; the run prints the count, the period and the swing.
+- `"zigzag:left"` / `"zigzag:right"` (also before the numbers:
+  `"zigzag:right:0.5:6"`) is the side of travel the first half leg goes
+  to; left is the default. Pairs routed side by side run leg beside leg
+  when their zig-zag hops start and end at the same place along the axis
+  and take the same numbers. Measured square to the legs they are then
+  cos(angle) times as far apart as their centre-lines are across the axis:
+  2.2% closer at 12 degrees.
+- P and N: the corners are mitred like any other bend of a pair, so the
+  two traces are parallel at the pair's gap on every leg and through every
+  corner, and nothing crosses. A zig-zag has as many corners one way as
+  the other; with track in line with the hop before and after it, it adds
+  no skew. Along an axis both traces are 1 / cos(angle) times as long as
+  the hop: 2.2% more at 12 degrees. The lengths printed are those of the
+  copper.
+- Pads and vias: the pair joins its pads and its vias from a cut square
+  across it, so a zig-zag has to start and end a waypoint away from them,
+  with a little straight track in between (1mm in the example: the runs
+  of 0.7mm that `cs pcb weave` lists for pair A below, and track inside
+  the breakout at the pads). One that does not is a routing error:
+  `A_P/A_N: 'zigzag' hop (12.0, 10.0)->(69.0, 10.0) ends at the pair's
+  pads; add a waypoint so that a little straight track lies between them
+  and the zig-zag`. A `"direct"` hop next to the pads is accepted: the
+  traces then leave for the pads from a cut square to that hop, and where
+  the pads' stubs are not in line with it the gap is narrower at that
+  point, by up to (1 - cos(the angle between them)) x the pair's pitch.
+- Layers: a zig-zag is laid out the same on any copper layer, with the
+  width and gap of the pair's class for that layer, and each layer's hop
+  takes its own marker.
+- Length and skew tuning: put the `"skew"` or `"meander:..."` marker next
+  to the `"zigzag"` one (either order) and the tuning goes on the whole
+  legs of the zig-zag. Meanders fill the legs from the first one on, as
+  several `"meander"` hops would. Skew bumps go on leg after leg, each
+  taking as many as it holds; when all the legs together cannot hold what
+  is needed, that is a routing error which says how much they do hold.
+  The report names each leg by its own two ends.
+
+Tuning sections and the angle: skew bumps and meanders are built on the
+segment they sit on, so they follow its angle and are not turned back onto
+the board's axes. The top of a bump is parallel to the segment and its
+diagonals are 45 degrees to it; the legs of a meander are square to it and
+its corner cuts 45 degrees to it. On a zig-zag leg at 12 degrees that is
+track 12 and 33 degrees off the axes, none of it within 10 degrees of one.
+(The 45 degree parts come within 10 degrees of an axis on a segment that
+is itself more than 35 degrees off the axes.) On a hop along an axis the
+tuning is orthogonal and 45 degree track as before, part of it along the
+axes. `cs pcb weave` measures all of it like any other track.
+
+The AGX Orin guide has two sets of serpentine rules. Both name their
+dimensions in a figure that is a picture, so how they map onto the tuning
+sections is this tool's reading and not the guide's wording.
+
+Table 7-25 (MGBE, beside the 10 degree angle) asks for `L1 >= 3 x W2`,
+`L2 >= 1.5 x L1`, `Sx <= 2 x S`. Read as W2 the trace width, L1 the length
+of a bump, L2 the straight trace between two bumps, S the pair's gap and
+Sx the gap where a bump is:
+
+| Rule | Skew bumps of `"skew"` | |
+|---|---|---|
+| `L1 >= 3 x W2` | the top of a bump is 3 x the trace width | met |
+| `L2 >= 1.5 x L1` | `r.skew_spacing` x 3 x the trace width between two bumps; the default is 1 | met with `r.skew_spacing = 1.5`, not by default |
+| `Sx <= 2 x S` | a bump is at most the pair's gap high, so the gap at most doubles | met, unless `"skew:<mm>"` gives a higher bump |
+
+If L1 is the whole bump with its two diagonals, `L2 >= 1.5 x L1` needs
+`r.skew_spacing = 1.5 x (1 + 2 x bump height / (3 x trace width))`; the
+run prints the height.
+
+Table 7-19 (PCIe) refers to the USB 3.2 serpentine rules instead: a bend
+angle of 135 degrees or more, "A spacing" 4 x the trace width or more,
+"B, C length" 1.5 x or more, "jog width" 3 x or more. Every corner of a
+skew bump and of a meander turns by 45 degrees, which is a 135 degree
+bend, and a corner between two zig-zag legs at 12 degrees is a 156 degree
+one. A, B, C and the jog width are not matched to the tuning sections
+here. What a skew bump measures: its top 3 x the trace width, each
+diagonal 1.41 x its height (the height is at most the pair's gap), and
+`r.skew_spacing` x 3 x the trace width of plain trace to the next bump.
+
+The same USB 3.2 rules say not to do skew compensation in the breakout
+region: name a hop after the breakout for `"skew"`. `"meander"` on a pair
+moves both traces together at the pair's gap and is not what either set
+of rules describes.
+
+### Fibre-weave check: `cs pcb weave`
+
+```bash
+cs pcb weave <project_dir> <build>                              # every routed differential pair
+cs pcb weave <project_dir> <build> --net 'PEX_*' --class DIFF_85R
+cs pcb weave <project_dir> <build> --max-run 3 --exclude 180,76,206,90 --json weave.json
+```
+
+Measures on the finished board, whatever made its copper, how much of each
+net runs along the board's axes. The board of the example above with a
+third pair routed straight:
+
+```
+[default] fibre weave: 6 net(s); track less than 10 degrees off the board's x or y axis is on the weave
+  limits (mm): longest run 5, on-weave 10; not counted: within 6.5 of the net's own pads (breakout), 0 excluded box(es)
+  net  class        total  on-weave  breakout  excluded  longest run
+  A_N  DIFF_90R    61.740     2.785     3.820     0.000  0.727 F.Cu (56.290, 10.160)->(57.017, 10.160)
+  A_P  DIFF_90R    61.740     2.785     3.820     0.000  0.727 F.Cu (22.983, 9.840)->(23.710, 9.840)
+  B_N  DIFF_90R    63.751     0.517    10.143     0.000  0.517 B.Cu (62.983, 20.160)->(63.501, 20.160)
+  B_P  DIFF_90R    63.751     0.484    10.176     0.000  0.484 B.Cu (63.017, 19.840)->(63.501, 19.840)
+  D_N  DIFF_90R    60.075    47.001    12.819     0.000  47.001 F.Cu (16.499, 40.160)->(63.501, 40.160)  <- FAIL (run, total)
+  D_P  DIFF_90R    60.075    47.001    12.819     0.000  47.001 F.Cu (16.499, 39.840)->(63.501, 39.840)  <- FAIL (run, total)
+weave error: D_N: longest run 47.001mm is over 5mm; 47.001mm on the weave is over 10mm
+weave error: D_P: longest run 47.001mm is over 5mm; 47.001mm on the weave is over 10mm
+  4 of 6 net(s) pass
+```
+
+- Which nets: without `--net` / `--class`, every differential pair on the
+  board that has copper on both nets (named `..._P` / `..._N` or `...+` /
+  `...-`). `--net PATTERN` (repeatable, `*` and `?`; a net inside a sheet
+  also matches without its leading `/`) and `--class NAME` (repeatable,
+  `*` and `?`) pick nets by name and by net class; a net that matches any
+  of them is checked, pair or not. The two nets of a pair are listed
+  together and each has its own verdict.
+- `total`: the net's track on all layers, in mm. Via heights and pad
+  lengths are not track and are not in it.
+- `on-weave`: the track that runs less than `--angle` degrees (default 10,
+  the design guides' angle) off the x or the y axis, outside the breakout
+  and excluded regions. A leg laid out at exactly the angle counts as off
+  the weave.
+- `longest run`: the most on-weave track joined end to end on one layer
+  along one axis, with its layer and two ends. Corners between an x run
+  and a y run, a via, and any stretch off the weave end a run.
+- `breakout`: on-weave track within `--breakout` mm (default 6.5,
+  straight-line distance) of one of the net's own pads. A pair leaves a
+  pin field, a connector or its coupling capacitors square to them; that
+  track is listed in this column and not counted. The default is the
+  breakout region of the guide's PCIe table (41.9 ps at its 6.4 ps/mm).
+  `--breakout 0` counts everything.
+- `excluded`: on-weave track inside an `--exclude x0,y0,x1,y1` box (board
+  mm, repeatable): a stretch the designer accepts as it is, such as a
+  tuning section on a hop along an axis. Listed in this column and not
+  counted. Where a box and a pad's surroundings overlap, the track is
+  breakout.
+- Tuning sections are measured like any other track. On the legs of a
+  zig-zag none of their copper is within 10 degrees of an axis (see
+  Zig-zag routing, above), so they add nothing and need no option. On a
+  hop along an axis their parts along the axes are on the weave and are
+  counted, unless a box excludes them.
+- Verdict: a net fails when its longest run is over `--max-run` (default
+  5mm) or its on-weave track over `--max-total` (default 10mm). The design
+  guide gives the angle and no length under which straight routing is
+  acceptable, so these two limits are this tool's defaults; set the
+  design's own. A pair that is zig-zagged from the end of its breakout to
+  the other, with a short straight stub at each via pair, passes.
+- Arcs are measured as chords of 2 degrees.
+- `--json PATH` also writes the limits and, per net, the figures above
+  with every run (`layer`, `axis`, `length`, `start`, `end`) and `failed`
+  (`run`, `total`).
+- Exit status: 1 when a net fails, or when `--net` / `--class` match no
+  routed net; 2 for an option that cannot be read; 0 otherwise, also when
+  nothing was asked for and the board has no routed pair.
 
 ## Fabrication and assembly package: `cs pcb fab`
 

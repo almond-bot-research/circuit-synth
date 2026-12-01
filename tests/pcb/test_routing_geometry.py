@@ -454,3 +454,332 @@ def test_via_height_follows_what_the_via_joins():
     assert net_length(inner, [here], [((9.5, -0.5, 10.5, 0.5), "F.Cu", 0.0)], DEPTHS)["via_length"] == pytest.approx(0.3597)
     assert net_length(inner, [here], [((9.5, -0.5, 10.5, 0.5), None, 0.0)], DEPTHS)["via_length"] == 0
     assert net_length(inner, [here], [((11.5, -0.5, 12.5, 0.5), "F.Cu", 0.0)], DEPTHS)["via_length"] == 0
+
+
+# ------------------------------------------------------ any-angle segments
+
+from circuit_synth.pcb.scripts.routing_geometry import BENDS, skew_capacity, zigzag  # noqa: E402
+
+
+def _off_axis(a, b):
+    """Degrees between segment a-b and the board axis it is nearest to (0 to 45)."""
+    dx, dy = abs(b[0] - a[0]), abs(b[1] - a[1])
+    return math.degrees(math.atan2(min(dx, dy), max(dx, dy)))
+
+
+def _cross(a, b, c, d):
+    """True when segments a-b and c-d cross or touch."""
+
+    def turn(p, q, r):
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+    d1, d2, d3, d4 = turn(c, d, a), turn(c, d, b), turn(a, b, c), turn(a, b, d)
+    if ((d1 > 0) != (d2 > 0)) and ((d3 > 0) != (d4 > 0)):
+        return True
+    return _between(a, b, c, d) < 1e-9
+
+
+def _crossings(first, second=None):
+    """How often a polyline meets itself (joints aside), or another polyline."""
+    one = list(zip(first, first[1:]))
+    if second is None:
+        return sum(_cross(*s, *t) for i, s in enumerate(one) for t in one[i + 2:])
+    return sum(_cross(*s, *t) for s in one for t in zip(second, second[1:]))
+
+
+def _turns(points):
+    """The signed turn (degrees, + to the left of travel) at each inner point."""
+    out = []
+    for a, b, c in zip(points, points[1:], points[2:]):
+        (ux, uy), (vx, vy) = heading(a, b), heading(b, c)
+        out.append(math.degrees(math.atan2(uy * vx - ux * vy, ux * vx + uy * vy)))
+    return out
+
+
+def test_direct_hop_is_one_segment_at_any_angle():
+    assert BENDS == ("sd", "ds", "direct")
+    assert dogleg((0, 0), (5, 2), "direct") == [(5, 2)]
+    assert dogleg((0, 0), (-3, 7), "direct") == [(-3, 7)]
+    assert dogleg((0, 0), (5, 0), "direct") == [(5, 0)]
+    # mixed with 45 degree hops; direct hops in line with each other merge like any others
+    pts = expand_path([(0, 0), (4, 0), (14, 3), (24, 6), (30, 6), (33, 9)], ["sd", "direct", "direct", "sd", "sd"])
+    assert pts == [(0, 0), (4, 0), (24, 6), (30, 6), (33, 9)]
+
+
+def test_expand_path_takes_a_hop_as_its_own_polyline():
+    hop = [(2, 0.5), (4, -0.5), (5, 0)]
+    assert expand_path([(0, 0), (1, 0), (5, 0), (8, 0)], ["sd", hop, "sd"]) == [(0, 0), (1, 0), *hop, (8, 0)]
+    with pytest.raises(ValueError, match="ends on"):
+        expand_path([(0, 0), (5, 0)], [[(2, 0.5), (4, 0)]])
+
+
+@pytest.mark.parametrize("turn", [3.0, 10.0, 24.0, 33.3, 45.0, 77.7, 90.0, 120.0, 135.0])
+@pytest.mark.parametrize("start", [0.0, 12.0, 101.5, 250.0])
+def test_offset_around_a_corner_at_any_angle(start, turn):
+    # two 10mm segments: the first heads `start` degrees round from east, the second turns right by `turn`
+    d = 0.17
+    first, second = math.radians(start), math.radians(start + turn)
+    centre = [(0.0, 0.0), (10 * math.cos(first), 10 * math.sin(first))]
+    centre.append((centre[1][0] + 10 * math.cos(second), centre[1][1] + 10 * math.sin(second)))
+    outer, inner = offset_path(centre, d), offset_path(centre, -d)
+    cost = d * math.tan(math.radians(turn) / 2)
+    for trace, sign in ((outer, 1), (inner, -1)):
+        # one joint per corner, d from both segments it joins: the mitre
+        assert len(trace) == 3
+        for (a, b), (ta, tb) in zip(zip(centre, centre[1:]), zip(trace, trace[1:])):
+            assert _seg_distance(a, b, ta) == pytest.approx(d)
+            assert _seg_distance(a, b, tb) == pytest.approx(d)
+            assert heading(ta, tb) == pytest.approx(heading(a, b))
+        # each segment at the corner is longer (outside) or shorter (inside) by d * tan(turn / 2)
+        assert path_length(trace) == pytest.approx(20 + 2 * sign * cost, abs=1e-9)
+    # the ends stay square to the centre-line
+    assert math.dist(outer[0], inner[0]) == pytest.approx(2 * d)
+    assert math.dist(outer[2], inner[2]) == pytest.approx(2 * d)
+    # the two never come closer than their spacing, the corner included
+    gaps = [_between(pa, pb, na, nb) for pa, pb in zip(outer, outer[1:]) for na, nb in zip(inner, inner[1:])]
+    assert min(gaps) == pytest.approx(2 * d)
+
+
+def test_offset_rejects_a_corner_too_sharp_to_mitre():
+    # 135 degrees is what 45 degree routing can turn by, and still is a corner
+    assert len(offset_path([(0, 0), (10, 0), (5, 5)], 0.1)) == 3
+    with pytest.raises(ValueError, match=r"turns 168.7 degrees at \(10, 0\); a corner can be mitred up to 135"):
+        offset_path([(0, 0), (10, 0), (0, 2)], 0.1)
+    with pytest.raises(ValueError, match="turns 150.0 degrees"):
+        offset_path([(0, 0), (10, 0), (10 - 5 * math.cos(math.radians(30)), 2.5)], 0.1)
+
+
+ANY_ANGLE = [(0.0, 0.0), (6.0, 0.0), (16.0, 2.5), (24.0, -1.0), (29.0, 4.0), (30.5, 13.0), (41.0, 15.2), (50.0, 15.2)]
+
+
+@pytest.mark.parametrize("side", [1, -1])
+def test_any_angle_pair_keeps_its_gap_and_its_length_is_exact(side):
+    pitch = 0.165 + 0.15
+    centre = expand_path(ANY_ANGLE, ["direct"] * (len(ANY_ANGLE) - 1))
+    assert centre == ANY_ANGLE
+    p, n = pair_tracks(centre, pitch, side)
+    assert len(p) == len(n) == len(centre)
+    # parallel to the centre-line and to each other, the gap the same along every segment
+    for (ca, cb), (pa, pb), (na, nb) in zip(zip(centre, centre[1:]), zip(p, p[1:]), zip(n, n[1:])):
+        assert heading(pa, pb) == pytest.approx(heading(ca, cb))
+        assert heading(na, nb) == pytest.approx(heading(ca, cb))
+        assert _seg_distance(pa, pb, na) == pytest.approx(pitch)
+        assert _seg_distance(pa, pb, nb) == pytest.approx(pitch)
+        assert _seg_distance(ca, cb, pa) == pytest.approx(pitch / 2)
+    # through the bends too: nowhere are the traces closer than that, and neither meets itself or the other
+    assert min(_between(pa, pb, na, nb) for pa, pb in zip(p, p[1:]) for na, nb in zip(n, n[1:])) == pytest.approx(pitch)
+    assert _crossings(p) == _crossings(n) == _crossings(p, n) == 0
+    # lengths: P is `side` x pitch / 2 to the left, so a turn to the left (+) shortens it
+    cost = sum(math.tan(math.radians(turn) / 2) for turn in _turns(centre))
+    assert path_length(p) == pytest.approx(path_length(centre) - side * pitch * cost, abs=1e-9)
+    assert path_length(n) == pytest.approx(path_length(centre) + side * pitch * cost, abs=1e-9)
+    assert (path_length(p) + path_length(n)) / 2 == pytest.approx(path_length(centre), abs=1e-9)
+
+
+def test_pair_fans_out_to_its_vias_at_any_heading():
+    pitch, via_pitch = 0.315, 0.75
+    setback = pair_via_setback(pitch, via_pitch)
+    for degrees in (0.0, 12.0, -33.0, 97.0, 200.0):
+        along = (math.cos(math.radians(degrees)), math.sin(math.radians(degrees)))
+        at = (20.0, 10.0)
+        start = (at[0] - 8 * along[0], at[1] - 8 * along[1])
+        stop = (at[0] - setback * along[0], at[1] - setback * along[1])
+        p_via, n_via = pair_vias(at, along, via_pitch, 1)
+        p, n = pair_tracks([start, stop], pitch, 1, end=(p_via, n_via), end_bend="direct")
+        # one segment from the end of each trace to its via, 45 degrees off the pair's heading
+        assert len(p) == len(n) == 3 and p[-1] == p_via and n[-1] == n_via
+        for trace in (p, n):
+            turn = abs(_turns(trace)[0])
+            assert turn == pytest.approx(45.0)
+        assert path_length(p) == pytest.approx(path_length(n), abs=1e-9)
+
+
+# ----------------------------------------------------------------- zig-zag
+
+HOPS = [((10.0, 20.0), (50.0, 20.0)), ((50.0, 20.0), (10.0, 20.0)), ((10.0, 20.0), (10.0, 60.0)),
+        ((10.0, 60.0), (10.0, 20.0))]
+
+
+@pytest.mark.parametrize("angle", [10.0, 12.0, 15.0, 22.5, 30.0, 45.0])
+@pytest.mark.parametrize("a, b", HOPS)
+def test_zigzag_legs_are_all_at_the_angle(a, b, angle):
+    points, count, period, height = zigzag(a, b, angle, 0.6)
+    # exactly the two waypoints at its ends, not close to them
+    assert points[0] == a and points[-1] == b
+    assert count >= 1 and len(points) == 2 * count + 2
+    # every leg is `angle` off the axis the hop runs along (and so further off the other one)
+    assert all(_off_axis(p, q) == pytest.approx(angle, abs=1e-9) for p, q in zip(points, points[1:]))
+    # it swings the same distance either side of the hop, within the room given, to the left first
+    across = [v for _, v in _local(points, a, b)]
+    assert max(across) == pytest.approx(height) and min(across) == pytest.approx(-height)
+    assert height <= 0.6 + 1e-9
+    assert across[1] == pytest.approx(height)
+    # whole periods, all the same: a half leg, 2 x count - 1 whole ones, a half leg
+    legs = [math.dist(p, q) for p, q in zip(points, points[1:])]
+    assert legs[0] == pytest.approx(legs[-1]) and legs[1] == pytest.approx(2 * legs[0])
+    assert all(leg == pytest.approx(legs[1]) for leg in legs[1:-1])
+    assert count * period == pytest.approx(40.0)
+    assert path_length(points) == pytest.approx(40.0 / math.cos(math.radians(angle)), abs=1e-9)
+    # as few periods as the room allows: one fewer would swing past it
+    assert height * count / (count - 1) > 0.6 if count > 1 else True
+
+
+def test_zigzag_period_is_honoured():
+    a, b = (0.0, 0.0), (40.0, 0.0)
+    # a period that divides the hop is the period
+    points, count, period, height = zigzag(a, b, 12.0, 2.0, 8.0)
+    assert (count, period) == (5, pytest.approx(8.0))
+    assert [x for x, _ in points] == pytest.approx([0, 2, 6, 10, 14, 18, 22, 26, 30, 34, 38, 40])
+    assert height == pytest.approx(2.0 * math.tan(math.radians(12.0)))          # 0.425mm either side
+    assert [y for _, y in points[1:-1]] == pytest.approx([-height, height] * 5)   # left of east is -y
+    # one that does not is the next shorter one that does: never longer than asked for
+    points, count, period, height = zigzag(a, b, 12.0, 2.0, 7.0)
+    assert count == 6 and period == pytest.approx(40.0 / 6) and period <= 7.0
+    assert zigzag(a, b, 12.0, 5.0, 100.0)[1:3] == (1, pytest.approx(40.0))
+    # the room either side limits it too, and alone when no period is given: 4 x half-width / tan(angle)
+    longest = 4 * 0.5 / math.tan(math.radians(12.0))                             # 9.409mm
+    points, count, period, height = zigzag(a, b, 12.0, 0.5)
+    assert count == math.ceil(40.0 / longest) == 5 and period == pytest.approx(8.0)
+    assert height == pytest.approx(0.4251, abs=1e-4) and height <= 0.5
+    assert zigzag(a, b, 12.0, 0.5, 20.0)[1] == 5                                 # the room governs
+    assert zigzag(a, b, 12.0, 0.5, 2.0)[1] == 20                                 # the period governs
+    assert zigzag(a, b, 12.0, 0.1)[3] <= 0.1
+
+
+def test_zigzag_starts_on_the_side_asked_for():
+    a, b = (0.0, 0.0), (40.0, 0.0)
+    left, right = zigzag(a, b, 12.0, 0.5)[0], zigzag(a, b, 12.0, 0.5, first="right")[0]
+    assert left[1][1] < 0 < right[1][1]                                          # left of east is -y
+    assert right == [(x, -y) for x, y in left]
+    with pytest.raises(ValueError, match="'left' or 'right'"):
+        zigzag(a, b, 12.0, 0.5, first="up")
+
+
+@pytest.mark.parametrize("a, b", [((0.0, 0.0), (40.0, 3.0)), ((5.0, 5.0), (3.5, -30.0)), ((0.0, 0.0), (-40.0, -8.0))])
+def test_zigzag_of_a_hop_off_the_axis_keeps_its_legs_at_the_angle(a, b):
+    points, count, period, height = zigzag(a, b, 12.0, 0.5, 5.0)
+    assert points[0] == a and points[-1] == b and count >= 1
+    # the legs are at 12 degrees to the board's axis, not to the hop: unequal lengths, the same angle
+    assert all(_off_axis(p, q) == pytest.approx(12.0, abs=1e-9) for p, q in zip(points, points[1:]))
+    legs = [math.dist(p, q) for p, q in zip(points[1:], points[2:-1])]
+    assert legs[0] != pytest.approx(legs[1]) and legs[0] == pytest.approx(legs[2])
+    # the corners are the same distance either side of the line between the waypoints
+    across = [v for _, v in _local(points, a, b)]
+    assert max(across) == pytest.approx(height) and min(across) == pytest.approx(-height)
+    assert height <= 0.5 + 1e-9 and period <= 5.0 + 1e-9
+    extent = max(abs(b[0] - a[0]), abs(b[1] - a[1]))
+    assert count * period == pytest.approx(extent)
+
+
+def test_zigzag_leaves_a_hop_that_is_off_the_weave_alone():
+    # 14 degrees off the x axis already: one segment, no periods
+    assert zigzag((0.0, 0.0), (40.0, 10.0), 12.0, 0.5) == ([(0.0, 0.0), (40.0, 10.0)], 0, 0.0, 0.0)
+    assert zigzag((0.0, 0.0), (10.0, 10.0), 12.0, 0.5)[1] == 0
+    at_the_angle = (40.0, 40.0 * math.tan(math.radians(12.0)))
+    assert zigzag((0.0, 0.0), at_the_angle, 12.0, 0.5)[0] == [(0.0, 0.0), at_the_angle]
+    # 11 degrees off is not enough for a 12 degree zig-zag
+    assert zigzag((0.0, 0.0), (40.0, 40.0 * math.tan(math.radians(11.0))), 12.0, 0.5)[1] >= 1
+
+
+def test_zigzag_says_what_it_cannot_do():
+    a, b = (0.0, 0.0), (40.0, 0.0)
+    for angle in (0.0, -5.0, 45.1, 90.0):
+        with pytest.raises(ValueError, match="over 0 and at most 45 degrees"):
+            zigzag(a, b, angle, 0.5)
+    with pytest.raises(ValueError, match="must be positive"):
+        zigzag(a, b, 12.0, 0.0)
+    with pytest.raises(ValueError, match="must be positive"):
+        zigzag(a, b, 12.0, 0.5, -1.0)
+    with pytest.raises(ValueError, match="coincident"):
+        zigzag(a, a, 12.0, 0.5)
+
+
+@pytest.mark.parametrize("first", ["left", "right"])
+@pytest.mark.parametrize("angle", [10.0, 12.0, 20.0])
+def test_zigzag_pair_stays_coupled_and_gains_no_skew(angle, first):
+    # a pair that arrives along x, zig-zags for 40mm and carries on along x
+    pitch = 0.165 + 0.15
+    a, b = (5.0, 0.0), (45.0, 0.0)
+    hop, count, period, height = zigzag(a, b, angle, 0.4, 6.0, first)
+    centre = expand_path([(0.0, 0.0), a, b, (50.0, 0.0)], ["sd", hop[1:], "sd"])
+    assert centre == [(0.0, 0.0), *hop, (50.0, 0.0)]
+    p, n = pair_tracks(centre, pitch, 1)
+    # P and N each follow every leg, the gap the same along all of them and through the bends
+    assert len(p) == len(n) == len(centre)
+    for (pa, pb), (na, nb) in zip(zip(p, p[1:]), zip(n, n[1:])):
+        assert heading(pa, pb) == pytest.approx(heading(na, nb))
+        assert _seg_distance(pa, pb, na) == pytest.approx(pitch)
+        assert _seg_distance(pa, pb, nb) == pytest.approx(pitch)
+    assert min(_between(pa, pb, na, nb) for pa, pb in zip(p, p[1:]) for na, nb in zip(n, n[1:])) == pytest.approx(pitch)
+    assert _crossings(p) == _crossings(n) == _crossings(p, n) == 0
+    # every leg of both traces is at the angle; only the straight ends are on an axis
+    for trace in (p, n):
+        assert all(_off_axis(s, e) == pytest.approx(angle, abs=1e-9) for s, e in zip(trace[1:], trace[2:-1]))
+    # as many bends one way as the other: no skew, and each trace is as long as the centre-line
+    exact = 10.0 + 40.0 / math.cos(math.radians(angle))
+    assert path_length(centre) == pytest.approx(exact, abs=1e-9)
+    assert path_length(p) == pytest.approx(exact, abs=1e-9)
+    assert path_length(n) == pytest.approx(exact, abs=1e-9)
+    # the outer trace stays within the room plus half the pair's pitch
+    assert max(abs(y) for _, y in p + n) == pytest.approx(height + pitch / (2 * math.cos(math.radians(angle))))
+
+
+# ------------------------------------------------- tuning at any angle
+
+def test_skew_bumps_follow_a_segment_at_any_angle():
+    # on a zig-zag leg: 12 degrees off the x axis
+    a = (10.0, 5.0)
+    b = (a[0] + 6.0 * math.cos(math.radians(12.0)), a[1] + 6.0 * math.sin(math.radians(12.0)))
+    points, count, height = skew_bumps(a, b, 0.2, 0.15, 0.495, "left")
+    assert points[0] == a and points[-1] == b
+    assert path_length(points) == pytest.approx(6.0 + 0.2, abs=1e-9)
+    # in the segment's own frame it is the bump of any other segment: diagonals at 45 degrees to it
+    local = _local(points, a, b)
+    assert all(is_45(p, q) for p, q in zip(local, local[1:]))
+    assert max(v for _, v in local) == pytest.approx(height) and min(v for _, v in local) > -1e-9
+    # so on the board none of it is nearer than 12 degrees to an axis
+    assert min(_off_axis(p, q) for p, q in zip(points, points[1:])) == pytest.approx(12.0)
+
+
+def test_meander_follows_a_segment_at_any_angle():
+    a = (10.0, 5.0)
+    b = (a[0] - 12.0 * math.sin(math.radians(15.0)), a[1] + 12.0 * math.cos(math.radians(15.0)))
+    points, count, height = meander(a, b, 2.5, 0.8, 0.5, "both")
+    assert points[0] == a and points[-1] == b
+    assert path_length(points) == pytest.approx(12.0 + 2.5, abs=1e-9)
+    local = _local(points, a, b)
+    assert all(is_45(p, q) for p, q in zip(local, local[1:]))
+    assert min(_off_axis(p, q) for p, q in zip(points, points[1:])) == pytest.approx(15.0)
+
+
+def test_skew_bumps_spacing_is_a_parameter():
+    a, b = (0.0, 0.0), (15.0, 0.0)
+    top = 0.495
+    # NVIDIA's serpentine rule wants 1.5 x the bump's length of plain trace between two bumps
+    points, count, height = skew_bumps(a, b, 0.5, 0.15, top, "left", spacing=1.5 * top)
+    assert count == 5 and path_length(points) == pytest.approx(15.5, abs=1e-9)
+    local = _local(points, a, b)
+    flats = [(p, q) for p, q in zip(local, local[1:]) if abs(p[1]) < 1e-9 and abs(q[1]) < 1e-9]
+    assert len(flats) == count + 1
+    assert all(q[0] - p[0] == pytest.approx(1.5 * top) for p, q in flats[1:-1])
+    assert flats[0][1][0] == pytest.approx(15.0 - flats[-1][0][0])               # still in the middle
+    # not given, it is the bump's top: what it has always been
+    assert skew_bumps(a, b, 0.5, 0.15, top, "left") == skew_bumps(a, b, 0.5, 0.15, top, "left", spacing=top)
+    # 5 x (2 x 0.1207 + 0.495 + 0.7425) = 7.395mm
+    with pytest.raises(ValueError, match=r"5 bump\(s\) of 0.121mm need 7.395mm; the segment has 7.000mm"):
+        skew_bumps(a, (7.0, 0.0), 0.5, 0.15, top, "left", spacing=1.5 * top)
+
+
+@pytest.mark.parametrize("length", [0.6, 1.2, 1.53, 2.0, 3.3, 7.0, 15.0])
+@pytest.mark.parametrize("spacing", [None, 0.7425])
+def test_skew_capacity_is_what_fits(length, spacing):
+    amplitude, top = 0.15, 0.495
+    most = skew_capacity(length, amplitude, top, spacing)
+    a, b = (0.0, 0.0), (length, 0.0)
+    if most:
+        points, count, height = skew_bumps(a, b, most, amplitude, top, "left", spacing)
+        assert path_length(points) == pytest.approx(length + most, abs=1e-9) and height <= amplitude + 1e-9
+    else:
+        assert length < top + (spacing or top)                                   # not even a flat bump's worth
+    with pytest.raises(ValueError, match="the segment has"):
+        skew_bumps(a, b, most + 0.001, amplitude, top, "left", spacing)

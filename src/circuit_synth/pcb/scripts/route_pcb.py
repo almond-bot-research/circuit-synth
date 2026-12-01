@@ -18,7 +18,9 @@ that defines `route(r)` and calls the `Router` API:
 Waypoints are `"REF.PAD"` (pad centre; the pad's net must match),
 `(x, y)` in board mm, or `r.at("REF.PAD", dx, dy)`. Consecutive waypoints
 are joined with 45 degree doglegs ("sd" = straight then diagonal, the
-default; put "ds" before a waypoint for diagonal then straight).
+default; put "ds" before a waypoint for diagonal then straight), or, after
+"direct", with one segment at whatever angle the two waypoints make. Each
+of the three holds until another is given.
 
 Layers are the board's own enabled copper layers (`r.layers`); naming any
 other is a RoutingError that lists them. `"via:<layer>"` drops a via at the
@@ -32,7 +34,8 @@ Differential pairs: `r.pair((P net, N net), ...)` routes both traces along
 one centre-line of `(x, y)` waypoints, `width + gap` apart centre to centre,
 with the same tokens as `route`. Corners are mitred so the gap holds round
 every bend (the outer trace is longer than the inner one; that is the skew a
-turn costs). A `(P pad, N pad)` tuple as the first or last item connects the
+turn costs), whatever the angle of the turn up to 135 degrees; a sharper
+one is a RoutingError. A `(P pad, N pad)` tuple as the first or last item connects the
 pads: the pair is coupled from the first centre-line waypoint to the last,
 and each pad is joined to its trace's end of that section with a dogleg in
 the bend mode in effect ("sd": straight out of the pad, then diagonal). P
@@ -45,6 +48,30 @@ degree diagonals to two vias side by side across the direction of travel
 must leave its vias straight on (or straight back) and needs a centre-line
 segment either side. `pair` returns, and the run prints, each trace's length
 and the skew (P minus N).
+
+Zig-zag: `"zigzag"` before a waypoint of a `pair` lays that hop out as legs
+at `r.zigzag_angle` (default 12 degrees) to the board's x or y axis,
+whichever the hop is nearer, swinging to either side of the straight line
+between its two waypoints and ending exactly on them. It is the routing the
+Jetson design guides make mandatory for PCIe Gen4 pairs against the
+fibre-weave effect: a trace that runs along the glass weave of the laminate
+sees another dielectric than its partner does, and legs 10 degrees or more
+off the axes average that out (ZIGZAG_MIN_ANGLE; a smaller `r.zigzag_angle`
+is a RoutingError). `"zigzag:<half-width>"` and
+`"zigzag:<half-width>:<period>"` give, in mm, how far the centre-line may
+swing from the hop's line (default `r.zigzag_half_width`, 0.5) and the
+longest period, one swing each way (default `r.zigzag_period`, None: as
+long as the half-width allows). The hop gets the fewest whole periods that
+keep within both, the first swing to the left of travel (`"zigzag:right"`,
+`"zigzag:right:0.3"`: to the right), so pairs side by side nest when their
+hops start and end in step. A hop that is at least the angle off both axes
+already is laid as one segment. The corners are mitred like any other: P
+and N stay parallel at the pair's gap, and with straight track in line
+either side the zig-zag adds no skew; along an axis each trace is
+1 / cos(angle) times as long as the hop. The pair joins its pads and vias
+from a cut square across it, so a zig-zag starts and ends a waypoint away
+from them, with a little straight track in between; one that does not is a
+RoutingError. The run prints what every zig-zag came out as.
 
 Lengths are in mm. A net's length is its track on every layer, plus the
 height of each via between the outermost layers it joins (the layers of the
@@ -62,17 +89,25 @@ mm on an outer layer and mm on an inner one count the same.
 Length matching is planned like the rest: the planner names the segment,
 the tool sizes what goes on it and reports it. A marker between two
 waypoints names the hop from one to the other, which must be one straight
-segment:
+segment, or a zig-zag (the marker goes beside its "zigzag"): the tuning
+then goes on the whole legs of the zig-zag, one after the other. Bumps and
+meanders are built on the segment they sit on, so on a "direct" hop or a
+zig-zag leg they lie at its angle and stay off the board's axes, and on a
+hop along an axis they run along it:
 
 - `"skew"` (or `"skew:<amplitude mm>"`) in a `pair` with `skew=<mm>`: when
   P and N differ by more than that, the shorter trace gets small bumps on
   this hop that take the mismatch out. A bump leaves on a 45 degree
   diagonal away from the other trace, runs 3 x the trace width and comes
   back; it is at most the pair's gap high unless an amplitude is given (so
-  the gap at most doubles there), and bumps are 3 x the trace width apart.
-  With several "skew" hops each takes out the mismatch built up by the end
-  of its segment (the pads the pair starts at included) and the last one
-  the rest, so the bumps can sit near the bends that cause the mismatch.
+  the gap at most doubles there), and bumps are 3 x the trace width apart
+  (`r.skew_spacing`, default 1, times that: 1.5 is the 1.5 x the bump's
+  length the AGX Orin design guide's MGBE serpentine rule asks for between
+  two). On a zig-zag each leg takes the bumps it holds, from the first on,
+  and what the legs cannot hold together is a RoutingError. With several
+  "skew" hops each takes out the mismatch built up by the end of its
+  segment (the pads the pair starts at included) and the last one the
+  rest, so the bumps can sit near the bends that cause the mismatch.
 - `"meander:<left|right|both>:<amplitude mm>"` (`"meander:<mm>"` = both) in
   a `route` or `pair` with `length=<mm>`: an accordion on this hop brings
   the net (for a pair: the mean of its two nets, after the skew bumps) to
@@ -82,7 +117,8 @@ segment:
   The fewest meanders that reach the length are used, all the same height.
   Neighbouring legs keep `r.meander_spacing` (default 3) x the trace width
   of clear space between them, for a pair that many times its gap between
-  the facing traces. Several "meander" hops fill up in order.
+  the facing traces. Several "meander" hops fill up in order, as do the
+  legs of a zig-zag.
 - `r.match(name, nets, tolerance, length=None)` declares a match group:
   `nets` is a pattern (`"CSI0_D?_?"`) or a list of patterns and, for a link
   that runs through a series part, tuples of the nets that add up to one
@@ -137,6 +173,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pcbnew  # noqa: E402
 from design_rules import NetRules, load_board_setup  # noqa: E402
 from routing_geometry import (  # noqa: E402
+    BENDS,
     MEANDER_SIDES,
     expand_path,
     heading,
@@ -152,8 +189,10 @@ from routing_geometry import (  # noqa: E402
     path_length,
     side_of,
     skew_bumps,
+    skew_capacity,
     splice,
     via_span,
+    zigzag,
 )
 from stackup import copper_depths  # noqa: E402
 
@@ -161,6 +200,10 @@ GROUP = "routing"
 # Router.via_type -> pcbnew's via type. routing_geometry.via_span decides
 # which layers a type spans.
 _VIA_TYPES = {"through": "VIATYPE_THROUGH"}
+
+# The least angle (degrees) between a zig-zag leg and the board's axes: what
+# the module makers' design guides ask for against the fibre-weave effect.
+ZIGZAG_MIN_ANGLE = 10.0
 
 
 class RoutingError(Exception):
@@ -202,6 +245,16 @@ class Router:
                     f"has {len(depths)} copper layers, the board {len(self.layers)})"
                 )
         self.meander_spacing = 3.0
+        # Plain trace between two skew bumps, in bump tops (3 x the width).
+        self.skew_spacing = 1.0
+        # "zigzag" hops (see the module docstring): the angle of the legs to
+        # the board's axes in degrees, the room either side of the hop in mm
+        # when the marker gives none, the longest period in mm (None: as
+        # long as that room allows), and what each one came out as.
+        self.zigzag_angle = 12.0
+        self.zigzag_half_width = 0.5
+        self.zigzag_period: float | None = None
+        self.zigzags: list[str] = []
         self.tuning: list[str] = []
         self.groups: list[dict] = []
         self.tuned: list[dict] = []
@@ -302,11 +355,73 @@ class Router:
         raise RoutingError(f"{label}: {item!r} is not 'skew', 'skew:<mm>' or 'meander:<left|right|both>:<mm>'")
 
     @staticmethod
-    def _mark(label: str, item: str, tune: tuple, a, b) -> dict:
-        """The hop a->b as a tuning marker names it."""
-        if math.dist(a, b) < 1e-6 or not is_45(a, b):
-            raise RoutingError(f"{label}: the hop {a}->{b} marked {tune[0]!r} is not one straight segment")
-        return {"text": item, "kind": tune[0], "side": tune[1], "amplitude": tune[2], "a": a, "b": b}
+    def _zigzag_token(label: str, item: object) -> dict | None:
+        """A "zigzag" marker as {"text", "first": side of the first swing,
+        "half_width": mm or None, "period": mm or None}; None for anything
+        else."""
+        if not isinstance(item, str) or not (item == "zigzag" or item.startswith("zigzag:")):
+            return None
+        args = item.split(":")[1:]
+        first = args.pop(0) if args and args[0] in ("left", "right") else "left"
+        try:
+            numbers = [float(arg) for arg in args]
+        except ValueError:
+            numbers = [-1.0]
+        if len(numbers) > 2 or any(number <= 0 for number in numbers):
+            raise RoutingError(
+                f"{label}: {item!r} is not 'zigzag', 'zigzag:<half-width mm>', 'zigzag:<half-width mm>:<period mm>' "
+                "or one of those with 'left:' or 'right:' before the numbers"
+            )
+        return {"text": item, "first": first, "half_width": numbers[0] if numbers else None,
+                "period": numbers[1] if len(numbers) > 1 else None}
+
+    def _zigzag(self, label: str, title: str, layer: str, a: tuple, b: tuple, zig: dict) -> list:
+        """The points after `a` of the hop a->b marked "zigzag"; notes what
+        it came out as, under `title`, for the run's report."""
+        if self.zigzag_angle < ZIGZAG_MIN_ANGLE:
+            raise RoutingError(
+                f"{label}: r.zigzag_angle is {self.zigzag_angle:g}; a zig-zag leg has to be "
+                f"{ZIGZAG_MIN_ANGLE:g} degrees or more off the board's axes"
+            )
+        try:
+            points, count, period, height = zigzag(
+                a, b, self.zigzag_angle, zig["half_width"] or self.zigzag_half_width,
+                zig["period"] or self.zigzag_period, zig["first"],
+            )
+        except ValueError as e:
+            raise RoutingError(f"{label}: {zig['text']!r} hop {a}->{b}: {e}") from None
+        if count:
+            said = (f"{count} period(s) of {period:.3f}, {height:.3f} either side, "
+                    f"legs {self.zigzag_angle:g} degrees off the axis")
+        else:
+            off = math.degrees(math.atan2(*sorted((abs(b[0] - a[0]), abs(b[1] - a[1])))))
+            said = f"one segment, {off:.1f} degrees off the axes as it is"
+        self.zigzags.append(f"{title}: {layer} {a}->{b}: {said}")
+        return points[1:]
+
+    @staticmethod
+    def _mark(label: str, item: str, tune: tuple, a: tuple, b: tuple, hop: str | list = "sd") -> dict:
+        """The hop a->b as a tuning marker names it. `hop` is how the hop is
+        laid out: its bend mode, or the points of its zig-zag after `a`.
+        "legs" are the straight segments the tuning may go on: the hop, or
+        the whole legs of its zig-zag; "last" is the one the hop ends with."""
+        if isinstance(hop, str):
+            if math.dist(a, b) < 1e-6 or not (hop == "direct" or is_45(a, b)):
+                raise RoutingError(f"{label}: the hop {a}->{b} marked {tune[0]!r} is not one straight segment")
+            legs = [(a, b)]
+        else:
+            path = [a, *hop]
+            legs = list(zip(path, path[1:]))
+        return {"text": item, "kind": tune[0], "side": tune[1], "amplitude": tune[2], "a": a, "b": b,
+                "legs": legs[1:-1] or legs, "last": legs[-1]}
+
+    @staticmethod
+    def _leg(mark: dict, leg: tuple) -> str:
+        """A leg of a marked hop for the run's report: the hop as the routing
+        file gives it, a zig-zag leg to 0.001mm."""
+        if leg == (mark["a"], mark["b"]):
+            return f"{leg[0]}->{leg[1]}"
+        return "->".join(str((round(x, 3), round(y, 3))) for x, y in leg)
 
     def _width(self, net: "pcbnew.NETINFO_ITEM", layer: str, width: float | None) -> float:
         return width or self.width or self.rules.value(net.GetNetname(), "track_width", layer)
@@ -329,10 +444,12 @@ class Router:
         pts = [self._point(p, n) for p in points]
         self._segments(n, pts, layer, self._width(n, layer, width))
 
-    def _segments(self, net, pts, layer: str, width: float) -> None:
+    def _segments(self, net, pts, layer: str, width: float, any_angle: bool = False) -> None:
+        """Tracks along a polyline. `any_angle`: the caller laid it out off
+        the 45 degree angles on purpose, so that is not worth a note."""
         lid = self.board.GetLayerID(self._layer(layer))
         for a, b in zip(pts, pts[1:]):
-            if not is_45(a, b):
+            if not any_angle and not is_45(a, b):
                 print(f"  note: {net.GetNetname()} segment {a}->{b} is not on a 45 degree angle")
             t = pcbnew.PCB_TRACK(self.board)
             t.SetStart(pcbnew.VECTOR2I(pcbnew.FromMM(a[0]), pcbnew.FromMM(a[1])))
@@ -378,9 +495,9 @@ class Router:
         """Route through waypoints with 45 degree doglegs.
 
         See the module docstring for the waypoint forms, the "via",
-        "via:<layer>", "sd"/"ds" and layer-name tokens, where the width
-        and via size come from when not given, and for `length` with its
-        "meander:..." markers.
+        "via:<layer>", "sd"/"ds"/"direct" and layer-name tokens, where the
+        width and via size come from when not given, and for `length` with
+        its "meander:..." markers.
         """
         n = self._net(net)
         pts: list[tuple[float, float]] = []
@@ -388,6 +505,7 @@ class Router:
         marks: list[dict] = []
         bend = "sd"
         mark = None
+        any_angle = "direct" in items
         # What to create, in order: ("run", layer, polyline, markers on it)
         # and ("via", at, from layer, to layer).
         steps: list[tuple] = []
@@ -397,9 +515,11 @@ class Router:
                 steps.append(("run", layer, expand_path(pts, bends), marks))
 
         for item in items:
-            if isinstance(item, str) and item in ("sd", "ds"):
+            if isinstance(item, str) and item in BENDS:
                 bend = item
                 continue
+            if self._zigzag_token(net, item):
+                raise RoutingError(f"{net}: 'zigzag' is for differential pairs")
             tune = self._tune_token(net, item)
             if tune:
                 if tune[0] == "skew":
@@ -414,7 +534,7 @@ class Router:
                 if pts:
                     bends.append(bend)
                 if mark:
-                    marks.append(self._mark(net, *mark, pts[-1], point))
+                    marks.append(self._mark(net, *mark, pts[-1], point, bend))
                     mark = None
                 pts.append(point)
                 continue
@@ -442,7 +562,7 @@ class Router:
             steps = self._tune_route(n, steps, width, via, length)
         for step in steps:
             if step[0] == "run":
-                self._segments(n, step[2], step[1], self._width(n, step[1], width))
+                self._segments(n, step[2], step[1], self._width(n, step[1], width), any_angle)
             else:
                 self.via(net, step[1], *(via or ()), between=(step[2], step[3]))
 
@@ -458,7 +578,7 @@ class Router:
         for i in runs:
             _, on, path, marks = steps[i]
             pitch = self._width(net, on, width) * (1 + self.meander_spacing)
-            slots += [(i, mark, pitch, *self._spot(name, mark, path)[1:]) for mark in marks]
+            slots += [(i, mark, pitch, *self._spot(name, mark, mark["legs"][0], path)[1:]) for mark in marks]
 
         def measure() -> float:
             tracks = [(steps[i][1], steps[i][2]) for i in runs]
@@ -472,7 +592,7 @@ class Router:
             _, on, path, marks = steps[i]
             points, note = self._meander(name, mark, a, b, extra, pitch)
             if note:
-                steps[i] = ("run", on, splice(path, self._spot(name, mark, path)[0], points), marks)
+                steps[i] = ("run", on, splice(path, self._spot(name, mark, mark["legs"][0], path)[0], points), marks)
                 said.append(f"{note}, {on} {mark['a']}->{mark['b']}")
         after = measure()
         if abs(after - length) > 2 * RESOLUTION:
@@ -488,12 +608,14 @@ class Router:
         """Route a differential pair, `nets` = (P net, N net), along a
         centre-line.
 
-        Items are `(x, y)` centre-line waypoints, the "sd"/"ds" and via
-        tokens of `route`, a layer name before the first waypoint, and a
-        `(P pad, N pad)` tuple as the first and/or last item. See the
-        module docstring for the geometry, `p`, where width, gap and via
-        sizes come from, and for `skew` and `length` with their "skew" and
-        "meander:..." markers. Returns the pair's lengths and skew.
+        Items are `(x, y)` centre-line waypoints, the "sd"/"ds"/"direct"
+        and via tokens of `route`, a layer name before the first waypoint,
+        a `(P pad, N pad)` tuple as the first and/or last item, and
+        "zigzag" before a waypoint for a hop laid out off the board's axes.
+        See the module docstring for the geometry, `p`, where width, gap
+        and via sizes come from, and for `skew` and `length` with their
+        "skew" and "meander:..." markers. Returns the pair's lengths and
+        skew.
         """
         p_net, n_net = self._net(nets[0]), self._net(nets[1])
         names = (p_net.GetNetname(), n_net.GetNetname())
@@ -521,12 +643,32 @@ class Router:
         bend = "sd"
         finished = False
         mark = None
+        zig = None
+        zigzagged = None  # the hop just laid out, when it is a zig-zag: (marker, from, to)
+        any_angle = False
         start_pads = None
+
+        def square(hop: tuple, which: str, what: str) -> None:
+            # Pads and vias are joined from a cut square across the pair; a leg at the zig-zag angle
+            # there would pinch the gap where the traces fan out.
+            raise RoutingError(
+                f"{label}: {hop[0]!r} hop {hop[1]}->{hop[2]} {which} at the pair's {what}; add a waypoint "
+                "so that a little straight track lies between them and the zig-zag"
+            )
+
         for item in items:
             if finished:
                 raise RoutingError(f"{label}: nothing may follow the end pads")
-            if isinstance(item, str) and item in ("sd", "ds"):
+            if isinstance(item, str) and item in BENDS:
                 bend = item
+                any_angle = any_angle or item == "direct"
+                continue
+            marker = self._zigzag_token(label, item)
+            if marker:
+                any_angle = True
+                if zig or not cur["pts"]:
+                    raise RoutingError(f"{label}: {item!r} goes between the two waypoints of the hop it marks")
+                zig = marker
                 continue
             tune = self._tune_token(label, item)
             if tune:
@@ -534,11 +676,14 @@ class Router:
                     raise RoutingError(f"{label}: {item!r} goes between the two waypoints of the hop it marks")
                 mark = (item, tune)
                 continue
-            if mark and (isinstance(item, str) or isinstance(item[0], str)):
-                raise RoutingError(f"{label}: {mark[0]!r} goes between the two waypoints of the hop it marks")
+            pending = mark[0] if mark else zig["text"] if zig else None
+            if pending and (isinstance(item, str) or isinstance(item[0], str)):
+                raise RoutingError(f"{label}: {pending!r} goes between the two waypoints of the hop it marks")
             if isinstance(item, (tuple, list)) and len(item) == 2 and all(isinstance(s, str) for s in item):
                 ends = (self._point(item[0], p_net), self._point(item[1], n_net))
                 if cur["pts"]:
+                    if zigzagged:
+                        square(zigzagged, "ends", "pads")
                     cur["end"], cur["end_bend"] = ends, bend
                     finished = True
                 elif sections or cur["start"] is not None:
@@ -554,12 +699,19 @@ class Router:
                         "and a (P pad, N pad) tuple at the ends"
                     )
                 point = (float(item[0]), float(item[1]))
+                hop, zigzagged = bend, None
+                if zig:
+                    zigzagged = (zig["text"], cur["pts"][-1], point)
+                    if len(cur["pts"]) == 1 and (sections or cur["start"] is not None):
+                        square(zigzagged, "starts", "vias" if sections else "pads")
+                    hop = self._zigzag(label, " / ".join(names), cur["layer"], cur["pts"][-1], point, zig)
+                    zig = None
                 if cur["pts"]:
-                    cur["bends"].append(bend)
+                    cur["bends"].append(hop)
                 else:
                     cur["start_bend"] = bend
                 if mark:
-                    cur["marks"].append(self._mark(label, *mark, cur["pts"][-1], point))
+                    cur["marks"].append(self._mark(label, *mark, cur["pts"][-1], point, hop))
                     mark = None
                 cur["pts"].append(point)
                 continue
@@ -571,12 +723,15 @@ class Router:
                 continue
             if not cur["pts"]:
                 raise RoutingError(f"{label}: 'via' before the first centre-line waypoint")
+            if zigzagged:
+                square(zigzagged, "ends", "vias")
             cur["via_to"] = self._via_target(label, cur["layer"], target)
             sections.append(cur)
             cur = section(cur["via_to"])
             cur["pts"].append(sections[-1]["pts"][-1])
-        if mark:
-            raise RoutingError(f"{label}: {mark[0]!r} goes between the two waypoints of the hop it marks")
+        if mark or zig:
+            pending = mark[0] if mark else zig["text"]
+            raise RoutingError(f"{label}: {pending!r} goes between the two waypoints of the hop it marks")
         sections.append(cur)
 
         # The geometry of each section: its centre-line, where its traces
@@ -606,7 +761,8 @@ class Router:
                     )
                 centre[0] = self._set_back(label, centre[0], centre[1], setback)
                 side = side_of(start[0], start[1], centre[0], centre[1])
-                start_bend = "sd"
+                # one segment from each via onto its trace: 45 degrees to the pair, whatever its heading
+                start_bend = "direct"
             elif start is not None:
                 pad_side = side_of(start[0], start[1], centre[0], centre[1])
                 if side and pad_side and pad_side != side:
@@ -622,7 +778,7 @@ class Router:
                 at, into = centre[-1], heading(centre[-2], centre[-1])
                 centre[-1] = self._set_back(label, centre[-1], centre[-2], setback)
                 vias = pair_vias(at, into, via_pitch, side)
-                end, end_bend = vias, "sd"
+                end, end_bend = vias, "direct"
                 arrived = (at, into, vias)
             elif end is not None:
                 pad_side = side_of(end[0], end[1], centre[-2], centre[-1])
@@ -646,8 +802,8 @@ class Router:
             traces = self._tune_pair(label, (p_net, n_net), frames, traces, tracks, via_size[0], start_pads,
                                      skew, length)
         for frame, (p_pts, n_pts) in zip(frames, traces):
-            self._segments(p_net, p_pts, frame["layer"], frame["width"])
-            self._segments(n_net, n_pts, frame["layer"], frame["width"])
+            self._segments(p_net, p_pts, frame["layer"], frame["width"], any_angle)
+            self._segments(n_net, n_pts, frame["layer"], frame["width"], any_angle)
             if frame["vias"]:
                 for name, at in zip(names, frame["vias"]):
                     self.via(name, at, *via_size, between=(frame["layer"], frame["via_to"]))
@@ -666,7 +822,8 @@ class Router:
         names = [net.GetNetname() for net in nets]
         marks = [(i, mark) for i, frame in enumerate(frames) for mark in frame["marks"]]
         skews = [(i, mark) for i, mark in marks if mark["kind"] == "skew"]
-        meanders = [(i, mark) for i, mark in marks if mark["kind"] == "meander"]
+        # a "meander" on a zig-zag hop is one on each of its legs, filled in order
+        meanders = [(i, mark, leg) for i, mark in marks if mark["kind"] == "meander" for leg in mark["legs"]]
         if skews and skew is None:
             raise RoutingError(f"{label}: 'skew' needs the mismatch to allow: skew=<mm>")
         if meanders and length is None:
@@ -702,7 +859,8 @@ class Router:
                 if k == len(skews) - 1:
                     built_up = mismatch
                 else:
-                    upto = [self._spot(label, mark, traces[i][j], offset(frames[i], j))[0] + 2 for j in (0, 1)]
+                    upto = [self._spot(label, mark, mark["last"], traces[i][j], offset(frames[i], j))[0] + 2
+                            for j in (0, 1)]
                     built_up = ahead[i] + path_length(traces[i][0][:upto[0]]) - path_length(traces[i][1][:upto[1]])
                 if abs(built_up - done) > skew:
                     bumps.append((i, mark, 1 if built_up > done else 0, abs(built_up - done)))
@@ -711,32 +869,49 @@ class Router:
         extras: list[float] = []
         slots = [(mark, frames[i]["pitch"] + frames[i]["width"]
                   + self.meander_spacing * (frames[i]["pitch"] - frames[i]["width"]),
-                  *self._spot(label, mark, frames[i]["centre"])[1:]) for i, mark in meanders]
+                  *self._spot(label, mark, leg, frames[i]["centre"])[1:]) for i, mark, leg in meanders]
         bumped = (before[0] + before[1] + sum(extra for *_, extra in bumps)) / 2
         if length is not None:
             extras = self._lengthen(label, bumped, length, slots)
 
         centres = [frame["centre"] for frame in frames]
         said_length = []
-        for (i, mark), (_, pitch, a, b), extra in zip(meanders, slots, extras):
+        for (i, mark, leg), (_, pitch, a, b), extra in zip(meanders, slots, extras):
             points, note = self._meander(label, mark, a, b, extra, pitch)
             if note:
-                centres[i] = splice(centres[i], self._spot(label, mark, centres[i])[0], points)
-                said_length.append(f"{note}, {frames[i]['layer']} {mark['a']}->{mark['b']}")
+                centres[i] = splice(centres[i], self._spot(label, mark, leg, centres[i])[0], points)
+                said_length.append(f"{note}, {frames[i]['layer']} {self._leg(mark, leg)}")
         traces = [list(tracks(frame, centre)) for frame, centre in zip(frames, centres)]
         said_skew = []
         for i, mark, k, extra in bumps:
             frame = frames[i]
-            index, a, b = self._spot(label, mark, traces[i][k], offset(frame, k))
-            try:
-                points, count, height = skew_bumps(
-                    a, b, extra, mark["amplitude"] or frame["pitch"] - frame["width"], 3 * frame["width"],
-                    "left" if offset(frame, k) > 0 else "right",
+            amplitude, top = mark["amplitude"] or frame["pitch"] - frame["width"], 3 * frame["width"]
+            between = self.skew_spacing * top
+            # The bumps go on the hop, or on the legs of its zig-zag in order: each leg takes what it
+            # holds, until none are left to place.
+            spots = [self._spot(label, mark, leg, traces[i][k], offset(frame, k)) for leg in mark["legs"]]
+            room = [skew_capacity(math.dist(a, b), amplitude, top, between) for _, a, b in spots]
+            if len(spots) > 1 and extra > sum(room) + 1e-9:
+                raise RoutingError(
+                    f"{label}: {mark['text']!r} hop {mark['a']}->{mark['b']}: +{extra:.3f}mm of bumps does not fit "
+                    f"on the {len(spots)} legs of its zig-zag, which hold +{sum(room):.3f}mm"
                 )
-            except ValueError as e:
-                raise RoutingError(f"{label}: {mark['text']!r} hop {mark['a']}->{mark['b']}: {e}") from None
-            traces[i][k] = splice(traces[i][k], index, points)
-            said_skew.append(f"{count} bump(s) of {height:.3f} on {names[k]}, {frame['layer']} {mark['a']}->{mark['b']}")
+            for n, leg in enumerate(mark["legs"]):
+                share = extra if len(spots) == 1 else min(extra, room[n])
+                if share < 1e-9:
+                    continue
+                index, a, b = self._spot(label, mark, leg, traces[i][k], offset(frame, k))
+                try:
+                    points, count, height = skew_bumps(
+                        a, b, share, amplitude, top, "left" if offset(frame, k) > 0 else "right", between
+                    )
+                except ValueError as e:
+                    raise RoutingError(f"{label}: {mark['text']!r} hop {mark['a']}->{mark['b']}: {e}") from None
+                traces[i][k] = splice(traces[i][k], index, points)
+                said_skew.append(
+                    f"{count} bump(s) of {height:.3f} on {names[k]}, {frame['layer']} {self._leg(mark, leg)}"
+                )
+                extra -= share
 
         after = measure(traces)
         title = " / ".join(names)
@@ -761,11 +936,12 @@ class Router:
 
     # ----------------------------------------------------- length tuning
 
-    def _spot(self, label: str, mark: dict, path: list, offset: float = 0.0) -> tuple:
-        """Where a marked hop lies on a polyline that runs `offset` mm to
-        the left of it: (segment index, the ends of the part it covers)."""
-        nx, ny = left_normal(mark["a"], mark["b"])
-        a, b = ((point[0] + offset * nx, point[1] + offset * ny) for point in (mark["a"], mark["b"]))
+    def _spot(self, label: str, mark: dict, leg: tuple, path: list, offset: float = 0.0) -> tuple:
+        """Where a leg of a marked hop (the hop itself, or a leg of its
+        zig-zag) lies on a polyline that runs `offset` mm to the left of
+        it: (segment index, the ends of the part it covers)."""
+        nx, ny = left_normal(*leg)
+        a, b = ((point[0] + offset * nx, point[1] + offset * ny) for point in leg)
         try:
             return locate(path, a, b)
         except ValueError:
@@ -1162,6 +1338,10 @@ def main(argv: list[str]) -> int:
                 f"    {' / '.join(pair.nets)}: P {pair.p_length:.3f}, N {pair.n_length:.3f}, "
                 f"skew {pair.skew:+.3f}, {pair.via_pairs} via pair(s)"
             )
+    if router.zigzags:
+        print("  zig-zag (mm):")
+        for line in router.zigzags:
+            print(f"    {line}")
     if router.tuning:
         print("  tuning (mm):")
         for line in router.tuning:

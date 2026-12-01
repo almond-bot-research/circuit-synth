@@ -51,25 +51,34 @@ def components(circuit: dict) -> dict[str, dict]:
     return out
 
 
-def export(project_dir: Path, build_name: str) -> Path:
-    circuit = json.loads((project_dir / f"{build_name}.json").read_text())
+def group_parts(circuit: dict, include_dnp: bool = False) -> tuple[list[dict], list[str], list[str]]:
+    """Group a circuit's parts into BOM lines, ordered by first designator.
 
-    groups: dict[tuple[str, str], dict] = {}
+    Returns (groups, no_mpn_refs, dnp_refs). Each group carries its sorted
+    `refs`, a `dnp` flag, and the Value/Package/Manufacturer/MPN/DigiKey/
+    LCSC/Mouser fields. DNP parts are left out unless `include_dnp`, in which
+    case they form their own groups (never merged with fitted ones).
+    """
+    groups: dict[tuple[str, str, bool], dict] = {}
     dropped: list[str] = []
     dnp: list[str] = []
     for ref, comp in components(circuit).items():
         fields = comp.get("_extra_fields") or {}
-        if is_dnp(fields):
+        not_fitted = is_dnp(fields)
+        if not_fitted:
             dnp.append(ref)
-            continue
+            if not include_dnp:
+                continue
         mpn = fields.get("Partnumber", "")
         if not mpn:
-            dropped.append(ref)
+            if not not_fitted:
+                dropped.append(ref)
             continue
         group = groups.setdefault(
-            (comp.get("value", ""), mpn),
+            (comp.get("value", ""), mpn, not_fitted),
             {
                 "refs": [],
+                "dnp": not_fitted,
                 "Value": comp.get("value", ""),
                 "Package": comp.get("footprint", "").split(":")[-1],
                 "Manufacturer": fields.get("Manufacturer", ""),
@@ -81,16 +90,77 @@ def export(project_dir: Path, build_name: str) -> Path:
         )
         group["refs"].append(ref)
 
-    rows = []
-    for group in sorted(groups.values(), key=lambda g: ref_key(min(g["refs"], key=ref_key))):
-        refs = sorted(group["refs"], key=ref_key)
-        rows.append(
-            {
-                "Refs": " ".join(refs),
-                "Qty": len(refs),
-                **{key: group[key] for key in COLUMNS[2:]},
-            }
+    ordered = sorted(groups.values(), key=lambda g: ref_key(min(g["refs"], key=ref_key)))
+    for group in ordered:
+        group["refs"].sort(key=ref_key)
+    return ordered, sorted(dropped, key=ref_key), sorted(dnp, key=ref_key)
+
+
+# CircuitHub's BOM importer matches these header names
+# (docs.circuithub.com/en/articles/9388620); designators are comma-separated.
+CIRCUITHUB_COLUMNS = [
+    "Reference Designators",
+    "Quantity",
+    "Value",
+    "Manufacturer",
+    "Manufacturer Part Number",
+    "Supplier",
+    "Supplier Part Number",
+    "DNP",
+]
+
+
+def write_circuithub_bom(project_dir: Path, build_name: str, out: Path) -> Path:
+    """Write the BOM with CircuitHub's column names, DNP lines included.
+
+    Unlike `<build>.bom.csv` (what gets bought and placed), do-not-populate
+    parts stay in as their own lines marked `DNP`, so CircuitHub keeps their
+    placements but leaves them unfitted instead of guessing. Footprints with
+    no MPN (fiducials, mounting holes, logos) are listed as DNP too: the
+    design files still carry them as placements, and without a line CircuitHub
+    would count them as parts nobody chose.
+    """
+    circuit = json.loads((project_dir / f"{build_name}.json").read_text())
+    groups, no_mpn, _ = group_parts(circuit, include_dnp=True)
+    comps = components(circuit)
+    unsourced: dict[str, dict] = {}
+    for ref in no_mpn:
+        value = comps[ref].get("value", "")
+        line = unsourced.setdefault(
+            value,
+            {"refs": [], "dnp": True, "Value": value, "Manufacturer": "", "MPN": "",
+             "DigiKey": "", "Mouser": ""},
         )
+        line["refs"].append(ref)
+    groups = groups + list(unsourced.values())
+    with out.open("w", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=CIRCUITHUB_COLUMNS)
+        writer.writeheader()
+        for g in groups:
+            supplier, number = ("DigiKey", g["DigiKey"]) if g["DigiKey"] else ("Mouser", g["Mouser"])
+            writer.writerow(
+                {
+                    "Reference Designators": ",".join(g["refs"]),
+                    "Quantity": len(g["refs"]),
+                    "Value": g["Value"],
+                    "Manufacturer": g["Manufacturer"],
+                    "Manufacturer Part Number": g["MPN"],
+                    "Supplier": supplier if number else "",
+                    "Supplier Part Number": number,
+                    "DNP": "dnp" if g["dnp"] else "",
+                }
+            )
+    return out
+
+
+def export(project_dir: Path, build_name: str) -> Path:
+    circuit = json.loads((project_dir / f"{build_name}.json").read_text())
+    groups, dropped, dnp = group_parts(circuit)
+
+    rows = [
+        {"Refs": " ".join(g["refs"]), "Qty": len(g["refs"]), **{key: g[key] for key in COLUMNS[2:]}}
+        for g in groups
+    ]
 
     out = project_dir / f"{build_name}.bom.csv"
     with out.open("w", newline="") as fh:
@@ -100,7 +170,7 @@ def export(project_dir: Path, build_name: str) -> Path:
 
     print(f"[{build_name}] bom: {len(rows)} part numbers -> {out}")
     if dropped:
-        print(f"  no MPN, omitted: {', '.join(sorted(dropped, key=ref_key))}")
+        print(f"  no MPN, omitted: {', '.join(dropped)}")
     if dnp:
-        print(f"  DNP, omitted: {', '.join(sorted(dnp, key=ref_key))}")
+        print(f"  DNP, omitted: {', '.join(dnp)}")
     return out

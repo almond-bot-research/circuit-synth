@@ -2,7 +2,8 @@
 
 One row per part group (same value + manufacturer part number), columns as
 an assembly house expects them: reference designators, quantity, value,
-package, manufacturer, MPN, then distributor numbers.
+package, manufacturer, MPN, then distributor numbers (DigiKey, Mouser, LCSC;
+each from the part's field of that name, empty where the part has none).
 
 The source is `<build>.json`, which the build regenerates from the part
 definitions in Python every run - not the schematic. circuit-synth preserves
@@ -30,7 +31,7 @@ from pathlib import Path
 
 from circuit_synth.pcb.scripts.kicadpcb import is_dnp
 
-COLUMNS = ["Refs", "Qty", "Value", "Package", "Manufacturer", "MPN", "DigiKey", "LCSC"]
+COLUMNS = ["Refs", "Qty", "Value", "Package", "Manufacturer", "MPN", "DigiKey", "Mouser", "LCSC"]
 
 
 def ref_key(ref: str) -> tuple[str, int]:
@@ -83,8 +84,8 @@ def group_parts(circuit: dict, include_dnp: bool = False) -> tuple[list[dict], l
                 "Manufacturer": fields.get("Manufacturer", ""),
                 "MPN": mpn,
                 "DigiKey": fields.get("DigiKey", ""),
-                "LCSC": fields.get("LCSC", ""),
                 "Mouser": fields.get("Mouser", ""),
+                "LCSC": fields.get("LCSC", ""),
             },
         )
         group["refs"].append(ref)

@@ -15,6 +15,7 @@ cs pcb compare <ref.kicad_pcb> <project_dir> <build> <map.json>
 cs pcb extract-footprints <board> ref=out_dir:name ...
 cs pcb route <project_dir> <build> [--lengths PATTERN]   # apply routing.py (hand-planned, below)
 cs pcb pads|drc|render <project_dir> <build> ...  # pad positions, DRC with coordinates, a picture
+cs pcb fab <project_dir> <build> [--zip PATH] [--package DIR]   # fab + assembly package (below)
 cs kicad-py <script> [args]                      # escape hatch: run under pcbnew Python
 cs setup-kicad                                   # register ${CIRCUIT_SYNTH_LIB} in KiCad
 ```
@@ -428,6 +429,95 @@ def route(r):
 - The tool does not look for room: an amplitude that runs the meander into
   other copper shows up in `cs pcb drc`, as for any other trace.
 
+## Fabrication and assembly package: `cs pcb fab`
+
+```bash
+cs pcb fab <project_dir> <build>                       # write <project_dir>/fab/
+cs pcb fab <project_dir> <build> --package <out_dir>   # ... and the two archives to hand out
+cs pcb fab <project_dir> <build> --zip <file.zip>      # ... and all of fab/ in one archive
+```
+
+The command runs `cs bom export` first, then the preflight (DRC errors,
+unconnected items and copper gaps below the fab's minimum abort; paste,
+fiducial and missing-MPN findings are warnings), then writes
+`<project_dir>/fab/`:
+
+| File | Content |
+| --- | --- |
+| `gerbers/<build>-<layer>.g*` | X2 gerbers: every copper layer, mask, paste, silkscreen, outline. Silkscreen is clipped by the solder mask openings (`--subtract-soldermask`). |
+| `gerbers/<build>-PTH.drl`, `<build>-NPTH.drl` | Excellon drill files, plated and non-plated holes apart. |
+| `gerbers/<build>-PTH-drl_map.gbr`, `<build>-NPTH-drl_map.gbr` | Drill maps, one per drill file. |
+| `gerbers/<build>-job.gbrjob` | Gerber job file (stackup, list of gerbers). |
+| `<build>-pos.csv` | Position file: populated footprints, both sides. |
+| `<build>.xml` | IPC-2581 revision C. |
+| `<build>.bom.csv` | The BOM CSV of `cs bom export`. |
+| `<build>-dnp.csv` | The do-not-populate parts, when there are any. |
+| `<build>.assembly.pdf`, `assembly/` | The designer's documents for the assembler (see below), when the layout directory has them. |
+| `README.txt` | Units, origin and axes of the coordinates; what each file is; hole counts per drill file. |
+| `<build>.kicad_pcb`, `.kicad_pro`, `.kicad_dru` | The ECAD source, unchanged. |
+
+- **Coordinates.** Gerbers, drill files, drill maps and the position file
+  are in mm from the lower-left corner of the board outline (the box around
+  the centre lines of everything on `Edge.Cuts`), X to the right and Y up,
+  seen from the top; bottom-side parts are not mirrored. So every
+  coordinate on the board is between 0 and the board's width or height.
+  kicad-cli takes this origin from the board file's drill/place origin, so
+  the exports run on a copy of the board in a temporary directory with that
+  origin set. The board in the layout directory is only read; an origin set
+  there by hand is not used. The IPC-2581 keeps KiCad's page coordinates
+  (`X_ipc = X + left`, `Y_ipc = Y - bottom`, both printed in `README.txt`).
+- **IPC-2581.** kicad-cli's file is rewritten in three respects; every
+  other line of it stays as kicad-cli wrote it:
+  - KiCad 9 keeps one list of names for layers, pins, components and nets
+    and appends `_1` to a name that is taken, so `C1` becomes `C1_1` on a
+    board that also has a part with a pin `C1`. Each component gets the
+    board's designator back, in every place the file names it (`Component`,
+    the BOM's `RefDes`, every `componentRef`). A name is only changed when
+    exactly one component can be meant; a designator the file still lacks
+    afterwards (two footprints with one designator) is a warning. Pin
+    numbers are left as kicad-cli wrote them.
+  - The BOM characteristics keep `Value`, `Manufacturer`, `Partnumber`,
+    `MPN`, `DigiKey`, `Mouser` and `LCSC` (`BOM_CHARACTERISTICS` in
+    `fab_export.py`). Every other footprint property is dropped: library
+    metadata (`Author`, `License`, `KiLib_Generator`, `checksum`), the
+    part's `address`, and the `LCSC Part` number an imported footprint
+    carries for the part its geometry was drawn from.
+  - `quantity` of a BOM item counts its populated references, as the BOM
+    CSV does. kicad-cli marks a reference `populate="false"` when the
+    footprint is do-not-populate or excluded from the BOM (fiducials, test
+    points, mounting holes); those references stay listed, and an item
+    that has no other reference gets quantity 0.
+- **Documents for the assembler.** Two places in the layout directory are
+  picked up, nothing else: the file `<build>.assembly.pdf` (the assembly
+  drawing) and every file under `assembly/` (any depth; names starting
+  with a dot are skipped). They are copied into `fab/` on each run, and
+  what an earlier run copied is removed first.
+- **Earlier output.** Files in `fab/gerbers/` that an earlier run wrote for
+  the build are removed before the export, so the single `<build>.drl` of
+  earlier versions, or a layer the board no longer has, does not ship
+  beside the new files. Other files in `fab/gerbers/` are left alone and
+  are packed with the rest.
+
+`--package <out_dir>` writes the two archives to send out. The directory is
+created when missing and has to be outside `fab/`, which `--zip` packs as a
+whole:
+
+| Archive | Content |
+| --- | --- |
+| `<name>_fab.zip` | Everything in `fab/gerbers/` (gerbers, both drill files, drill maps, job file) and `README.txt`, at the top level of the archive. |
+| `<name>_assembly.zip` | `<build>.xml`, `<build>.bom.csv`, `<build>-pos.csv`, `<build>-dnp.csv`, `README.txt`, `<build>.assembly.pdf`, `assembly/`. |
+
+`<name>` comes from the board's title block: title, revision and date,
+joined with `_`, each reduced to letters, digits and `. _ + -` (anything
+else becomes `-`). A board titled `Thor Carrier`, revision `v0.1.0`, dated
+`2026-11-30` gives `Thor-Carrier_v0.1.0_2026-11-30_fab.zip`. Without a
+title the build name stands in (`default_fab.zip`). The title block is only
+read; set it in KiCad's page settings or from the design's own scripts.
+
+`--zip <file.zip>` is unchanged: all of `fab/`, ECAD source included, under
+a `fab/` folder in one archive. Neither of the `--package` archives carries
+the ECAD source.
+
 ## Parts and sourcing
 
 ```bash
@@ -436,10 +526,17 @@ cs parts detail <MPN>                            # full distributor parameters
 cs parts import <LCSC_ID> --out <parts_root>     # one-command part onboarding (below)
 cs parts datasheet <MPN> --out <part_dir>        # download the datasheet PDF
 cs parts min-symbol ...                          # generate minimal KiCad symbols
-cs bom export <project_dir> <build>              # BOM CSV from the schematic
+cs bom export <project_dir> <build>              # BOM CSV from the build's circuit JSON
 cs bom verify [<project_dir> <build>] [--only MPN] [--low-stock BOARDS]
 cs docs snapshot <url> <out.md>                  # HTML -> markdown snapshot
 ```
+
+`cs bom export` writes `<build>.bom.csv`, one row per part number, with the
+columns `Refs, Qty, Value, Package, Manufacturer, MPN, DigiKey, Mouser,
+LCSC`. The three distributor columns come from the part's `DigiKey`,
+`Mouser` and `LCSC` fields and are empty where a part has none. Parts
+without an MPN and do-not-populate parts are left out. Read the file by
+column name: `Mouser` was added between `DigiKey` and `LCSC`.
 
 `cs bom verify` also checks stock on the distributor numbers the BOM records
 and prints it per part (`DigiKey 4,513,879 / Mouser 2,046,812`). A part

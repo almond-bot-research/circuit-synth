@@ -51,6 +51,7 @@ from design_rules import load_board_setup, part_dru_rules  # noqa: E402
 from fab_rules import apply_board_fab_defaults, apply_fab_rules  # noqa: E402
 from kicadpcb import (  # noqa: E402
     assign_nets,
+    clear_stale_fields,
     export_netlist,
     fp_lib_paths,
     heal_copper_nets,
@@ -139,7 +140,7 @@ def sync(project_dir: Path, build_name: str) -> None:
     for ref in removed:
         board.Delete(existing.pop(ref))
 
-    added, swapped = [], []
+    added, swapped, cleared = [], [], []
     staging_index = 0
     for ref, fpid in sorted(netlist.comps.items()):
         fp = existing.get(ref)
@@ -202,6 +203,8 @@ def sync(project_dir: Path, build_name: str) -> None:
                 desc.SetText("")
         for name, value in comp_fields.items():
             set_field(fp, name, value)
+        for name in clear_stale_fields(fp, comp_fields):
+            cleared.append(f"{ref}.{name}")
         # Value comes from the schematic on every sync, so footprint swaps
         # can't leave a stale display value behind (the fab exports' pos CSV
         # shows it to the assembler).
@@ -246,6 +249,8 @@ def sync(project_dir: Path, build_name: str) -> None:
         print(f"  added (staged below board): {', '.join(added)}")
     if swapped:
         print(f"  footprint swapped: {', '.join(swapped)}")
+    if cleared:
+        print(f"  sourcing fields the design no longer has, removed: {', '.join(cleared)}")
     if dnp_refs:
         print(f"  DNP (footprint kept, not populated): {', '.join(sorted(dnp_refs))}")
     for note in healed:

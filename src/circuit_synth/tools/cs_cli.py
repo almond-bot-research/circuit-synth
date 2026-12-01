@@ -8,7 +8,7 @@ writing ad-hoc scripts:
   cs pcb apply-layouts ...             seed a board from package layouts
   cs pcb compare ...                   verify connectivity against a reference board
   cs pcb extract-footprints ...        lift footprints out of a board
-  cs pcb fab ...                       export the assembler's quote package
+  cs pcb fab ...                       export the fabrication and assembly package
   cs pcb route ...                     apply a hand-written routing.py (not an autorouter)
   cs pcb pads|drc|render ...           inspect a board without opening pcbnew
   cs bom export ...                    write the BOM CSV
@@ -21,6 +21,11 @@ writing ad-hoc scripts:
   cs sim run <design_or_fw_dir>        run firmware simulation suites (firmware on Linux vs part models)
   cs sim pinmap <header> <netlist>     check firmware pin macros against the netlist
   cs sim parts | csrc                  list part models / locate the C simulation runtime
+  cs sim check <design_dir>            netlist checks: levels, straps, I2C, rails, budget, crystals, decoupling
+  cs sim analog <design_dir>           ngspice testbenches wired from the netlist (corners, Monte Carlo)
+  cs sim channel <design_dir>          loss estimates of the high-speed channels from stack-up and lengths
+  cs sim models                        list the board-simulation part models and what each captures
+  cs sim all <design_dir>              check + analog + channel, one summary
   cs docs snapshot                     snapshot a web page to markdown
   cs setup-kicad                       register ${CIRCUIT_SYNTH_LIB} for the KiCad GUI
   cs kicad-py                          run any script under a pcbnew-capable Python
@@ -120,15 +125,34 @@ def pcb_apply_layouts(project_dir: str, build_name: str, mappings: tuple[str, ..
 @click.argument("project_dir", type=click.Path(exists=True, file_okay=False))
 @click.argument("build_name")
 @click.option("--zip", "zip_path", default="", help="Also write the package as a zip here.")
-def pcb_fab(project_dir: str, build_name: str, zip_path: str) -> None:
-    """Write the assembler's quote package to <project_dir>/fab/.
+@click.option(
+    "--package",
+    "package_dir",
+    default="",
+    type=click.Path(file_okay=False),
+    help="Also write <name>_fab.zip (for the board fab) and <name>_assembly.zip "
+    "(for the assembler) into this directory.",
+)
+def pcb_fab(project_dir: str, build_name: str, zip_path: str, package_dir: str) -> None:
+    """Write the fabrication and assembly package to <project_dir>/fab/.
 
-    X2 gerbers (all layers), drill + map, position CSV, IPC-2581 with
-    MPN/MFR/DigiKey columns, the BOM CSV, and the ECAD sources
-    (board/project/rules). Aborts on DRC errors and warns on
-    paste/fiducial/MPN issues the assembler would flag. Do-not-populate
-    parts are left out of the position file and the BOM, flagged in the
-    IPC-2581, and listed in <build>-dnp.csv.
+    X2 gerbers (all layers, silkscreen clipped by the solder mask), drill
+    files for plated and non-plated holes with their maps, position CSV,
+    IPC-2581 with MPN/MFR/DigiKey columns and the board's designators, the
+    BOM CSV, a README.txt, and the ECAD sources (board/project/rules).
+    Gerbers, drill and position files are in mm from the lower-left corner
+    of the board outline, Y up; the board file itself is not changed.
+    Aborts on DRC errors and warns on paste/fiducial/MPN issues the
+    assembler would flag. Do-not-populate parts are left out of the
+    position file and the BOM, flagged in the IPC-2581, and listed in
+    <build>-dnp.csv.
+
+    <build>.assembly.pdf and the files under assembly/ in the layout
+    directory go into the package as documents for the assembler.
+
+    --zip archives all of fab/. --package writes the two archives to hand
+    out, named from the board's title block (title, revision, date) or,
+    when that is empty, from the build name.
     """
     from circuit_synth.manufacturing.bom_csv import export as bom_export_fn
 
@@ -136,6 +160,8 @@ def pcb_fab(project_dir: str, build_name: str, zip_path: str) -> None:
     args = [str(Path(project_dir).resolve()), build_name]
     if zip_path:
         args += ["--zip", zip_path]
+    if package_dir:
+        args += ["--package", package_dir]
     _pcb_script("fab_export.py", args)
 
 
@@ -276,7 +302,8 @@ def bom() -> None:
 def bom_export(project_dir: str, build_name: str) -> None:
     """Write <build>.bom.csv from the build's canonical circuit JSON.
 
-    Parts with no MPN and parts marked DNP=True are left out.
+    Columns: Refs, Qty, Value, Package, Manufacturer, MPN, DigiKey, Mouser,
+    LCSC. Parts with no MPN and parts marked DNP=True are left out.
     """
     from circuit_synth.manufacturing.bom_csv import export
 
@@ -318,7 +345,7 @@ def bom_verify(builds: tuple[str, ...], only: str | None, low_stock: int) -> Non
 
 @cli.group()
 def sim() -> None:
-    """Firmware-in-the-loop simulation (docs/FIRMWARE_SIM.md)."""
+    """Simulation: firmware against part models (docs/FIRMWARE_SIM.md) and the board itself (docs/BOARD_SIM.md)."""
 
 
 @sim.command("run")
@@ -379,6 +406,464 @@ def sim_csrc() -> None:
     from circuit_synth.fwsim import CSRC_DIR
 
     click.echo(str(CSRC_DIR))
+
+
+def _board_setup(design_dir: str):
+    """Config, board and analysis of a design directory with a sim/board.toml."""
+    from loguru import logger
+
+    from circuit_synth.boardsim import Analysis, Board, load_config
+
+    logger.remove()
+    try:
+        config = load_config(design_dir)
+    except FileNotFoundError as exc:
+        raise SystemExit(str(exc)) from exc
+    board = Board.load(config.netlist)
+    return config, board, Analysis(board, config)
+
+
+def _board_report(
+    report, verbose: bool, json_path: str | None, markdown: str | None
+) -> None:
+    click.echo(report.text(verbose))
+    if json_path:
+        report.save_json(json_path)
+    if markdown:
+        Path(markdown).write_text(report.markdown() + "\n")
+
+
+@sim.command("check")
+@click.argument("design_dir", type=click.Path(exists=True))
+@click.option(
+    "-k",
+    "pattern",
+    default=None,
+    help="Only check groups whose name contains this text (several, separated by commas: any of them).",
+)
+@click.option(
+    "-v",
+    "verbose",
+    is_flag=True,
+    help="List every result, passes included, with notes.",
+)
+@click.option(
+    "--json",
+    "json_path",
+    default=None,
+    type=click.Path(dir_okay=False),
+    help="Also write the results as JSON.",
+)
+@click.option(
+    "--markdown",
+    default=None,
+    type=click.Path(dir_okay=False),
+    help="Also write the results as markdown tables.",
+)
+@click.option(
+    "--list", "list_checks", is_flag=True, help="List the check groups and exit."
+)
+def sim_check(
+    design_dir: str,
+    pattern: str | None,
+    verbose: bool,
+    json_path: str | None,
+    markdown: str | None,
+    list_checks: bool,
+) -> None:
+    """Netlist checks of DESIGN_DIR (needs sim/board.toml): everything the netlist and the data sheets decide."""
+    from circuit_synth.boardsim import checks
+
+    if list_checks:
+        for name, text in checks.available().items():
+            click.echo(f"{name:12} {text}")
+        return
+    _config, _board, an = _board_setup(design_dir)
+    report = checks.run(an, pattern)
+    _board_report(report, verbose, json_path, markdown)
+    sys.exit(1 if report.failed else 0)
+
+
+@sim.command("analog")
+@click.argument("design_dir", type=click.Path(exists=True, file_okay=False))
+@click.option(
+    "-k",
+    "pattern",
+    default=None,
+    help="Only testbenches whose name contains this text (several, separated by commas: any of them).",
+)
+@click.option(
+    "--mc",
+    default=0,
+    show_default=True,
+    help="Monte Carlo draws per testbench, on top of the corners.",
+)
+@click.option(
+    "--seed", default=1, show_default=True, help="Seed of the Monte Carlo draws."
+)
+@click.option("--jobs", default=4, show_default=True, help="ngspice runs in parallel.")
+@click.option(
+    "--typ", "typ_only", is_flag=True, help="Typical corner only (quick look)."
+)
+@click.option(
+    "--run",
+    "runs",
+    default=None,
+    help="Only the runs whose label contains this text (comma-separated: any), e.g. mc17 or vin30: repeats one run of a plan with the same draw.",
+)
+@click.option(
+    "--no-confirm",
+    "no_confirm",
+    is_flag=True,
+    help="Do not repeat a run that fails a check on a finer time grid (by default the finer run's result is the one reported).",
+)
+@click.option(
+    "--keep",
+    default=None,
+    type=click.Path(file_okay=False),
+    help="Keep decks, logs and raw files here.",
+)
+@click.option(
+    "--timeout",
+    default=1800.0,
+    show_default=True,
+    help="Seconds allowed per ngspice run.",
+)
+@click.option(
+    "-v",
+    "verbose",
+    is_flag=True,
+    help="List every result, passes included, with notes.",
+)
+@click.option(
+    "--json",
+    "json_path",
+    default=None,
+    type=click.Path(dir_okay=False),
+    help="Also write the results as JSON.",
+)
+@click.option(
+    "--markdown",
+    default=None,
+    type=click.Path(dir_okay=False),
+    help="Also write the results as markdown tables.",
+)
+@click.option(
+    "--list", "list_benches", is_flag=True, help="List the testbenches and exit."
+)
+def sim_analog(
+    design_dir: str,
+    pattern: str | None,
+    mc: int,
+    seed: int,
+    jobs: int,
+    typ_only: bool,
+    runs: str | None,
+    no_confirm: bool,
+    keep: str | None,
+    timeout: float,
+    verbose: bool,
+    json_path: str | None,
+    markdown: str | None,
+    list_benches: bool,
+) -> None:
+    """Run the ngspice testbenches of DESIGN_DIR (sim/tb_*.py), wired from its netlist."""
+    from circuit_synth.boardsim import bench
+
+    if list_benches:
+        for scenario in bench.load_scenarios(design_dir):
+            runs = len(scenario.variants()) * len(scenario.corners)
+            click.echo(
+                f"{scenario.name:22} {runs:3} runs  {scenario.summary} ({scenario.file})"
+            )
+        return
+    _config, board, an = _board_setup(design_dir)
+    report = bench.run_scenarios(
+        design_dir,
+        board,
+        an,
+        only=pattern,
+        mc=mc,
+        seed=seed,
+        jobs=jobs,
+        keep=keep,
+        corners=not typ_only,
+        timeout=timeout,
+        progress=lambda text: click.echo(text, err=True),
+        runs=runs,
+        confirm=not no_confirm,
+    )
+    _board_report(report, verbose, json_path, markdown)
+    sys.exit(1 if report.failed else 0)
+
+
+@sim.command("channel")
+@click.argument("design_dir", type=click.Path(exists=True, file_okay=False))
+@click.option(
+    "-v",
+    "verbose",
+    is_flag=True,
+    help="List every result, passes included, with notes.",
+)
+@click.option(
+    "--json",
+    "json_path",
+    default=None,
+    type=click.Path(dir_okay=False),
+    help="Also write the results as JSON.",
+)
+@click.option(
+    "--markdown",
+    default=None,
+    type=click.Path(dir_okay=False),
+    help="Also write the results as markdown tables.",
+)
+def sim_channel(
+    design_dir: str, verbose: bool, json_path: str | None, markdown: str | None
+) -> None:
+    """Loss of the high-speed channels of DESIGN_DIR from its stack-up and lengths (sim/channels.toml)."""
+    from loguru import logger
+
+    from circuit_synth.boardsim import channel
+
+    logger.remove()
+    try:
+        report = channel.run(design_dir)
+    except FileNotFoundError as exc:
+        raise SystemExit(str(exc)) from exc
+    _board_report(report, verbose, json_path, markdown)
+    sys.exit(1 if report.failed else 0)
+
+
+@sim.command("models")
+@click.argument("pattern", required=False)
+@click.option(
+    "-v",
+    "verbose",
+    is_flag=True,
+    help="Also print each model's parameters with their data sheet spread.",
+)
+def sim_models(pattern: str | None, verbose: bool) -> None:
+    """List the board-simulation part models: what each captures, what it leaves out, and its sources."""
+    from loguru import logger
+
+    from circuit_synth.boardsim.parts import PartModel, all_models
+
+    logger.remove()
+    for model in sorted(all_models(), key=lambda m: m.name.lower()):
+        if pattern and pattern.lower() not in model.name.lower():
+            continue
+        kinds = []
+        if model.pins:
+            kinds.append("pin data")
+        if (
+            type(model).checks is not PartModel.checks
+            or type(model).facts is not PartModel.facts
+        ):
+            kinds.append("configuration checks")
+        if model.has_spice():
+            kinds.append(
+                f"SPICE ({model.fidelity.kind})" if model.fidelity else "SPICE"
+            )
+        click.echo(f"{model.name}: {model.summary}")
+        click.echo(f"    has: {', '.join(kinds) or 'ratings only'}")
+        if model.doc:
+            click.echo(f"    source: {model.doc}")
+        fid = model.fidelity
+        if fid and model.has_spice():
+            for line in fid.captures:
+                click.echo(f"    captures: {line}")
+            for line in fid.omits:
+                click.echo(f"    leaves out: {line}")
+            if fid.figures:
+                click.echo(f"    data sheet figures: {'; '.join(fid.figures)}")
+            click.echo(
+                f"    origin: {fid.origin}"
+                + (f"; licence: {fid.licence}" if fid.licence else "")
+            )
+        if verbose:
+            for key, par in model.params.items():
+                click.echo(
+                    f"    {key} = {par.lo:g} / {par.typ:g} / {par.hi:g}  ({par.source})"
+                )
+    # Passive parts have no model class: their data is a table keyed by part number.
+    from circuit_synth.boardsim import capdata
+
+    for mpn, ind in sorted(capdata.INDUCTORS.items()):
+        if pattern and pattern.lower() not in mpn.lower():
+            continue
+        click.echo(f"{mpn}: inductor data (DC resistance, saturation, self-resonance)")
+        click.echo(f"    source: {ind.source}")
+        click.echo(
+            f"    captures: DC resistance {ind.dcr:g} Ohm; inductance falling with DC current ({ind.isat_drop * 100:.0f} % at {ind.isat:g} A, quadratic below)"
+            if ind.isat
+            else f"    captures: DC resistance {ind.dcr:g} Ohm"
+        )
+        if ind.rf:
+            click.echo(
+                f"    captures: impedance over frequency as an equivalent circuit fitted to the data sheet chart ({len(ind.rf.chart)} points, within {ind.rf.fit * 100:.1f} %): self-resonance and core loss"
+            )
+            click.echo(
+                f"    leaves out: anything beyond the chart's last point ({max(f for f, _z in ind.rf.chart) / 1e6:g} MHz), part-to-part spread other than the inductance tolerance, temperature"
+            )
+        else:
+            click.echo(
+                "    leaves out: self-resonance and core loss (an ideal inductance with a series resistance)"
+            )
+        click.echo(
+            "    origin: written here from the data sheet; no vendor model is used"
+        )
+    for mpn, cap in sorted(capdata.CAPS.items()):
+        if pattern and pattern.lower() not in mpn.lower():
+            continue
+        click.echo(f"{mpn}: capacitor data" + (f" ({cap.note})" if cap.note else ""))
+        if cap.bias:
+            click.echo(f"    captures: capacitance over DC voltage ({cap.bias.source})")
+        if cap.esr is not None:
+            click.echo(
+                f"    captures: series resistance {cap.esr:g} Ohm ({cap.esr_source})"
+            )
+        click.echo(
+            "    leaves out: temperature, ageing, AC-voltage dependence; the series inductance is a per-technology assumption (0.5 nH ceramic, 5.7 nH polymer)"
+        )
+
+
+@sim.command("all")
+@click.argument("design_dir", type=click.Path(exists=True, file_okay=False))
+@click.option(
+    "--mc", default=0, show_default=True, help="Monte Carlo draws per testbench."
+)
+@click.option("--jobs", default=4, show_default=True, help="ngspice runs in parallel.")
+@click.option(
+    "--seed", default=1, show_default=True, help="Seed of the Monte Carlo draws."
+)
+@click.option(
+    "--timeout",
+    default=1800.0,
+    show_default=True,
+    help="Seconds allowed per ngspice run.",
+)
+@click.option(
+    "--out",
+    default=None,
+    type=click.Path(file_okay=False),
+    help="Write check.json, analog.json, channel.json and the markdown tables here. The checks are written "
+    "as soon as they are done and every testbench as it finishes (analog.partial.json), so a run that is "
+    "stopped keeps what it had. An empty file named 'stop' in this directory ends the run (exit code 3) "
+    "when the testbench that is running has finished.",
+)
+@click.option(
+    "--resume",
+    is_flag=True,
+    help="With --out: take the testbenches that an earlier, interrupted run left in analog.partial.json "
+    "from there (same netlist, --mc and --seed) and run the rest.",
+)
+@click.option(
+    "--first",
+    "first",
+    default=None,
+    help="Run the testbenches whose name contains this text before the others (several, separated by "
+    "commas, in that order). The reports keep the usual order.",
+)
+def sim_all(
+    design_dir: str,
+    mc: int,
+    jobs: int,
+    seed: int,
+    timeout: float,
+    out: str | None,
+    resume: bool,
+    first: str | None,
+) -> None:
+    """Netlist checks, analogue testbenches and channel estimates of DESIGN_DIR, with one summary."""
+    import hashlib
+    import json
+    import os
+    from dataclasses import asdict
+
+    from circuit_synth.boardsim import bench, channel, checks
+    from circuit_synth.boardsim.results import Result
+
+    config, board, an = _board_setup(design_dir)
+    if resume and not out:
+        raise SystemExit("--resume needs --out: the earlier run's results are read from there")
+    # What a partial result belongs to: results of another netlist or another plan must not be mixed in.
+    key = {
+        "netlist_md5": hashlib.md5(Path(config.netlist).read_bytes()).hexdigest(),
+        "mc": mc,
+        "seed": seed,
+    }
+    partial = Path(out) / "analog.partial.json" if out else None
+    finished: dict[str, list[dict]] = {}
+    if resume and partial is not None and partial.is_file():
+        earlier = json.loads(partial.read_text())
+        if {k: earlier.get(k) for k in key} != key:
+            raise SystemExit(
+                f"{partial} is of another run ({ {k: earlier.get(k) for k in key} }, now {key}): not resumed"
+            )
+        finished = dict(earlier.get("benches", {}))
+        click.echo(f"resuming: {len(finished)} testbenches from {partial}", err=True)
+
+    def save(report, name: str) -> None:
+        Path(out).mkdir(parents=True, exist_ok=True)
+        report.save_json(Path(out) / f"{name}.json")
+        (Path(out) / f"{name}.md").write_text(report.markdown() + "\n")
+
+    def keep(name: str, rows: list) -> None:
+        if partial is None:
+            return
+        finished[name] = [asdict(row) for row in rows]
+        partial.parent.mkdir(parents=True, exist_ok=True)
+        tmp = partial.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps({**key, "benches": finished}, indent=1, ensure_ascii=False)
+        )
+        os.replace(tmp, partial)
+        # The way to stop a long run without losing the testbench that is running: an empty file OUT/stop.
+        stop = partial.parent / "stop"
+        if stop.exists():
+            stop.unlink()
+            click.echo(
+                f"stopped after {name} because {stop} was there; --resume runs the rest",
+                err=True,
+            )
+            sys.exit(3)
+
+    reports = {"check": checks.run(an)}
+    if out:
+        save(reports["check"], "check")
+    reports["analog"] = bench.run_scenarios(
+        design_dir,
+        board,
+        an,
+        mc=mc,
+        jobs=jobs,
+        seed=seed,
+        timeout=timeout,
+        progress=lambda text: click.echo(text, err=True),
+        done={
+            name: [Result(**row) for row in rows] for name, rows in finished.items()
+        },
+        on_scenario=keep,
+        first=first,
+    )
+    try:
+        reports["channel"] = channel.run(design_dir)
+    except FileNotFoundError as exc:
+        click.echo(f"channel: skipped ({exc})")
+    failed = False
+    for name, report in reports.items():
+        click.echo(f"\n######## cs sim {name}")
+        click.echo(report.text())
+        failed |= report.failed
+        if out:
+            save(report, name)
+    if partial is not None:
+        partial.unlink(missing_ok=True)  # analog.json has it all now
+    click.echo("\n######## summary")
+    for name, report in reports.items():
+        click.echo(f"{name:8} {report.summary()}")
+    sys.exit(1 if failed else 0)
 
 
 # --------------------------------------------------------------- circuithub

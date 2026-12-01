@@ -422,6 +422,29 @@ def set_field(fp, name: str, value: str) -> None:
         field.SetText(value)
 
 
+# The sourcing fields belong to the design: the BOM and the IPC-2581 read
+# them off the board. A footprint keeps a field set by an earlier sync, so
+# when a part loses one in Python (a distributor number dropped, a part swapped
+# for one without a Mouser number), the stale value has to go from the board
+# too, or the fab exports carry a number that belongs to another part.
+SOURCING_FIELDS = ("Manufacturer", "Partnumber", "DigiKey", "Mouser", "LCSC")
+
+
+def clear_stale_fields(fp, design_fields: dict[str, str]) -> list[str]:
+    """Remove the sourcing fields the design no longer gives this part.
+
+    Returns the names removed. Only SOURCING_FIELDS are touched; the
+    footprint library's own fields (MPN, LCSC Part, ...) are left alone.
+    """
+    removed = []
+    for name in SOURCING_FIELDS:
+        if name in design_fields or not fp.HasFieldByName(name):
+            continue
+        fp.RemoveField(name)
+        removed.append(name)
+    return removed
+
+
 def assign_nets(board, netlist: Netlist) -> list[str]:
     """Set pad nets from the netlist. Returns warnings."""
     import pcbnew

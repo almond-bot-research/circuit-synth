@@ -96,6 +96,17 @@ def _print_row(row: dict) -> None:
 
 # ------------------------------------------------------------------- search
 
+def _why(err: OSError) -> str:
+    """HTTP status and reason of a failed catalog request (urllib errors are OSErrors)."""
+    code = getattr(err, "code", None)
+    reason = getattr(err, "reason", None) or err
+    if not code:
+        return str(reason)
+    headers = getattr(err, "headers", None) or {}
+    retry = headers.get("Retry-After") or headers.get("X-RateLimit-Reset")
+    return f"HTTP {code}: {reason}" + (f", retry after {retry}" if retry else "")
+
+
 def search(query: str, limit: int = 10, in_stock: bool = False, package: str = "") -> int:
     """Print catalog candidates for a keyword query, DigiKey first."""
     dk = digikey_client()
@@ -107,14 +118,27 @@ def search(query: str, limit: int = 10, in_stock: bool = False, package: str = "
         )
 
     rows: list[dict] = []
+    failed = 0
     if dk is not None:
-        rows += [_digikey_row(p) for p in dk.search(query, limit=limit, in_stock=in_stock)]
+        try:
+            rows += [_digikey_row(p) for p in dk.search(query, limit=limit, in_stock=in_stock)]
+        except OSError as err:
+            # One catalog refusing (DigiKey's daily quota answers 429) must
+            # not hide the other's results.
+            print(f"DigiKey lookup failed ({_why(err)}) - DigiKey not searched")
+            failed += 1
     else:
         print("no DigiKey client - skipping DigiKey")
     if mo is not None:
-        rows += [_mouser_row(p) for p in mo.search(query, limit=limit, in_stock=in_stock)]
+        try:
+            rows += [_mouser_row(p) for p in mo.search(query, limit=limit, in_stock=in_stock)]
+        except OSError as err:
+            print(f"Mouser lookup failed ({_why(err)}) - Mouser not searched")
+            failed += 1
     else:
         print("no Mouser client (MOUSER_API_KEY) - skipping Mouser")
+    if failed and failed == (dk is not None) + (mo is not None):
+        return 1
 
     if package:
         want = norm(package)
@@ -144,10 +168,11 @@ def detail(mpn: str) -> int:
 
     found = False
     if dk is not None:
-        product = dk.by_number(mpn)
-        if product is None:
-            exact = [p for p in dk.search(mpn) if norm(p.get("ManufacturerProductNumber", "")) == norm(mpn)]
-            product = exact[0] if exact else None
+        try:
+            product = _digikey_product(dk, mpn)
+        except OSError as err:
+            print(f"DigiKey lookup failed ({_why(err)}) - DigiKey not searched")
+            product = None
         if product is not None:
             found = True
             row = _digikey_row(product)
@@ -184,13 +209,23 @@ def detail(mpn: str) -> int:
 
 # ---------------------------------------------------------------- datasheet
 
+def _digikey_product(dk, mpn: str) -> dict | None:
+    """DigiKey's record for an MPN: by number, else the exact match of a search."""
+    product = dk.by_number(mpn)
+    if product is None:
+        exact = [p for p in dk.search(mpn) if norm(p.get("ManufacturerProductNumber", "")) == norm(mpn)]
+        product = exact[0] if exact else None
+    return product
+
+
 def _datasheet_url(mpn: str) -> str:
     dk = digikey_client()
     if dk is not None:
-        product = dk.by_number(mpn)
-        if product is None:
-            exact = [p for p in dk.search(mpn) if norm(p.get("ManufacturerProductNumber", "")) == norm(mpn)]
-            product = exact[0] if exact else None
+        try:
+            product = _digikey_product(dk, mpn)
+        except OSError as err:
+            print(f"DigiKey lookup failed ({_why(err)}) - trying Mouser")
+            product = None
         url = (product or {}).get("DatasheetUrl", "")
         if url:
             return url

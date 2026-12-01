@@ -5,7 +5,9 @@ wired the way the netlist says. The point is to find out what the firmware
 cannot do with a board while the board can still change.
 
 (This is not `circuit_synth.simulation`, which is SPICE simulation of the
-circuit itself.)
+circuit itself. Simulating and checking the board's own circuits from its
+netlist, `cs sim check`, `cs sim analog` and `cs sim channel`, is in
+`BOARD_SIM.md`.)
 
 ```bash
 cs sim run designs/almond_can_hub              # every suite under a design

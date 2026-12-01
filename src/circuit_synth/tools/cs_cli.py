@@ -373,9 +373,9 @@ def circuithub() -> None:
     """CircuitHub fabrication + assembly (api.circuithub.com).
 
     Sign in once with `login`; `upload` sends a layout's fab package as a
-    project (first time) or a new revision, `quote` prices it. The layout's
-    circuithub.json records the project; commit it. Orders are placed from
-    the checkout link each quote offer prints.
+    project (first time) or a new revision, `quote` prices it, `order`
+    previews and (with --confirm-total) places an order. The layout's
+    circuithub.json records the project and orders; commit it.
     """
 
 
@@ -393,14 +393,17 @@ def _layout(project_dir: str) -> Path:
 @click.option("--scope", default="read design issues", show_default=True,
               help="Space-separated CircuitHub scopes; the sign-in page offers only access levels "
                    "within them (read = Read only, read design issues = Engineering).")
+@click.option("--full", is_flag=True, help="Ask for Full access (adds ordering + billing; needed by `order`).")
 @click.option("--port", default=8765, show_default=True, help="Loopback port for the redirect.")
 @click.option("--no-listen", is_flag=True, help="Only print the URL; finish with --finish.")
 @click.option("--timeout", default=300, show_default=True, help="Seconds to wait for the redirect.")
 @click.option("--finish", "finish_url", default="", help="Complete sign-in from the redirect URL the browser landed on.")
-def circuithub_login(scope: str, port: int, no_listen: bool, timeout: int, finish_url: str) -> None:
+def circuithub_login(scope: str, full: bool, port: int, no_listen: bool, timeout: int, finish_url: str) -> None:
     """Sign in to CircuitHub (OAuth in the browser; tokens in ~/.circuit_synth)."""
     from circuit_synth.manufacturing import circuithub as ch
 
+    if full:
+        scope = ch.FULL_SCOPE
     if finish_url:
         data = ch.finish_login(finish_url)
     elif not ch.login_flow(scope, port, listen=not no_listen, timeout=timeout):
@@ -563,7 +566,84 @@ def circuithub_quote(project_dir: str, build_name: str, quantities: tuple[int, .
     if csv_out:
         ch.write_quotes_csv(quotes, Path(csv_out))
         click.echo(f"offers -> {csv_out}")
+    click.echo(f"to order: cs circuithub order {project_dir} {build_name} --offer <OFFER> (previews first)")
     sys.exit(0 if all(q.get("orderable") for q in quotes) else 1)
+
+
+@circuithub.command("addresses")
+@click.option("--workspace", required=True, help="Workspace slug.")
+def circuithub_addresses(workspace: str) -> None:
+    """List the workspace's saved shipping addresses (Full access)."""
+    from circuit_synth.manufacturing import circuithub as ch
+
+    try:
+        items = ch.shipping_addresses(_hub(), workspace)
+    except ch.CircuitHubError as err:
+        raise SystemExit(ch.FULL_ACCESS_HINT if ch.needs_full_access(err) else str(err)) from err
+    for a in items:
+        click.echo(f"{a.get('id'):>8}  {ch.address_label(a)}")
+    if not items:
+        click.echo("no saved addresses; add one on circuithub.com")
+
+
+@circuithub.command("order")
+@click.argument("project_dir", type=click.Path(exists=True, file_okay=False))
+@click.argument("build_name")
+@click.option("--offer", "offer_id", required=True, type=int, help="Offer id from `cs circuithub quote`.")
+@click.option("--address", "address_id", default="", help="Shipping address id (default: the only/default one).")
+@click.option("--shipping", "shipping_option", default="", help="Shipping option id (listed when omitted).")
+@click.option("--payment", "payment_method", default="", help="Payment method id (default: the only/default one).")
+@click.option("--po", "po_number", default="", help="Purchase order number to put on the order.")
+@click.option("--confirm-total", default="",
+              help="Place the order: the exact total the preview printed. Without it, only previews.")
+def circuithub_order(project_dir: str, build_name: str, offer_id: int, address_id: str, shipping_option: str,
+                     payment_method: str, po_number: str, confirm_total: str) -> None:
+    """Preview an order for a quoted offer; with --confirm-total, place it.
+
+    Without --confirm-total nothing is created or charged: the preview shows
+    the address, shipping, payment method, tax and total. Re-run with
+    --confirm-total <TOTAL> to submit for exactly that total. A submit is
+    never retried (CircuitHub orders are not idempotent); if it fails
+    mid-flight, check `cs circuithub orders` before trying again.
+    Needs a Full access sign-in (`cs circuithub login --full`).
+    """
+    from circuit_synth.manufacturing import circuithub as ch
+
+    layout = _layout(project_dir)
+    hub = _hub()
+    project, rev = ch.current_revision(layout, build_name)
+    plan = ch.plan_order(hub, project["workspace"], rev["revisionId"], offer_id, address_id=address_id,
+                         shipping_option=shipping_option, payment_method=payment_method)
+    for line in ch.preview_report(plan.preview, plan.offer, plan.quote["quantity"], plan.address, plan.option, plan.method):
+        click.echo(line)
+    if not confirm_total:
+        click.echo(f"nothing ordered. To place it: add --confirm-total {plan.total}")
+        return
+    order = ch.place_order(hub, plan, confirm_total, po_number=po_number)
+    ch.record_order(layout, order, plan)
+    click.echo(f"ORDER PLACED: {ch.order_line(order)}")
+    click.echo(f"  recorded in {layout / ch.PROJECT_FILE}")
+
+
+@circuithub.command("orders")
+@click.option("--workspace", default="", help="Workspace slug (default: from PROJECT_DIR's circuithub.json).")
+@click.argument("project_dir", required=False, type=click.Path(exists=True, file_okay=False))
+def circuithub_orders(workspace: str, project_dir: str | None) -> None:
+    """List the workspace's orders: status, value, payment, ship date, tracking."""
+    from circuit_synth.manufacturing import circuithub as ch
+
+    if not workspace and project_dir:
+        workspace = ch.load_project(_layout(project_dir)).get("workspace", "")
+    if not workspace:
+        raise SystemExit("pass --workspace or a layout dir with circuithub.json")
+    try:
+        orders = _hub().get("/v1/orders", params={"workspace": workspace}).get("orders") or []
+    except ch.CircuitHubError as err:
+        raise SystemExit(ch.FULL_ACCESS_HINT if ch.needs_full_access(err) else str(err)) from err
+    for o in orders:
+        click.echo(ch.order_line(o))
+    if not orders:
+        click.echo("no orders")
 
 
 # -------------------------------------------------------------------- parts

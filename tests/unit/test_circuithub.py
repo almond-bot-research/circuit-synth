@@ -516,3 +516,108 @@ def test_bom_columns_assumption_is_one_readable_line():
     assert ch.describe_assumption(item) == (
         "default-bom.csv: read columns DNP->dnp, Manufacturer Part Number->manufacturerPartNumber"
     )
+
+
+# ------------------------------------------------------------------ order
+
+def order_api(total: str = "1902.52", orderable: bool = True, submit=None) -> FakeHTTP:
+    http = FakeHTTP()
+    http.on("GET", f"{API}/v1/quotes", {"quotes": [{
+        "id": 9001, "revisionId": 501, "quantity": 10, "state": "current",
+        "offers": [{"id": 880002, "service": "priority", "fabricationCountry": "US",
+                    "shipDate": {"earliest": "2026-12-07", "latest": "2026-12-07"},
+                    "price": {"manufacturingTotal": "1852.52"}}],
+    }]})
+    http.on("GET", f"{API}/v1/shipping-addresses",
+            {"shippingAddresses": [{"id": 7, "name": "Receiving", "company": "Almond", "street1": "1 Main St",
+                                    "city": "Oakland", "state": "CA", "countryCode": "US"}]})
+    http.on("POST", f"{API}/v1/quotes/9001/offers/880002/shipping-options",
+            {"shippingOptions": [{"id": "ups-ground", "label": "UPS Ground", "amount": "25.00"},
+                                 {"id": "ups-2day", "label": "UPS 2nd Day", "amount": "50.00"}]})
+    http.on("GET", f"{API}/v1/workspaces/almond/billing/payment-methods",
+            {"paymentMethods": [{"id": "card_1", "type": "card", "brand": "visa", "last4": "4242", "isDefault": True},
+                                {"id": "card_2", "type": "card", "brand": "amex", "last4": "1000", "isDefault": False}]})
+    http.on("POST", f"{API}/v1/orders/preview",
+            {"orderable": orderable, "blockers": [] if orderable else [{"code": "x", "message": "no"}],
+             "price": {"manufacturingSubtotal": "1852.52", "discounts": [], "manufacturingTotal": "1852.52",
+                       "shipping": "50.00", "tax": "0.00", "total": total},
+             "payment": {"amountDueNow": total, "amountDueLater": "0.00", "terms": None},
+             "quoteExpiresAt": "2026-12-01T02:00:00Z"})
+    http.on("POST", f"{API}/v1/orders", submit or Resp(201, {"id": 555, "status": "in-progress", "quantity": 10,
+                                                             "value": 1902.52, "projectName": "mantis",
+                                                             "revisionNumber": 1}))
+    return http
+
+
+def plan(http, **kw):
+    return ch.plan_order(ch.CircuitHub(token="t", http=http), "almond", 501, 880002, **kw)
+
+
+def test_order_lists_shipping_options_when_none_chosen():
+    with pytest.raises(SystemExit, match="ups-ground"):
+        plan(order_api())
+
+
+def test_preview_uses_default_card_and_only_address_and_submits_nothing():
+    http = order_api()
+    p = plan(http, shipping_option="ups-2day")
+    assert p.body == {"quoteId": 9001, "offerId": 880002, "shippingAddressId": 7,
+                      "shippingOptionId": "ups-2day", "paymentMethodId": "card_1"}
+    assert http.made("POST", "/v1/orders/preview")[0]["params"] == {"workspace": "almond"}
+    assert not [c for c in http.made("POST", "/v1/orders") if c["url"].endswith("/v1/orders")]
+    text = "\n".join(ch.preview_report(p.preview, p.offer, 10, p.address, p.option, p.method))
+    assert "TOTAL     $1,902.52" in text and "visa ending 4242" in text and "UPS 2nd Day" in text
+
+
+def test_expired_offer_asks_for_a_new_quote():
+    http = order_api()
+    with pytest.raises(SystemExit, match="quote` again"):
+        ch.plan_order(ch.CircuitHub(token="t", http=http), "almond", 501, 123, shipping_option="ups-ground")
+
+
+def test_wrong_confirmed_total_places_nothing():
+    http = order_api()
+    p = plan(http, shipping_option="ups-ground")
+    with pytest.raises(SystemExit, match="does not match"):
+        ch.place_order(ch.CircuitHub(token="t", http=http), p, "1900.00")
+    assert not [c for c in http.calls if c["url"].endswith("/v1/orders")]
+
+
+def test_confirmed_total_places_order_with_expected_total_and_ship_date():
+    http = order_api()
+    p = plan(http, shipping_option="ups-ground")
+    order = ch.place_order(ch.CircuitHub(token="t", http=http), p, "$1,902.52", po_number="PO-77")
+    assert order["id"] == 555
+    submit = [c for c in http.calls if c["url"].endswith("/v1/orders")]
+    assert len(submit) == 1
+    assert submit[0]["params"] == {"workspace": "almond"}
+    assert submit[0]["json"]["expectedTotal"] == "1902.52"
+    assert submit[0]["json"]["expectedShipDate"] == "2026-12-07"
+    assert submit[0]["json"]["poNumber"] == "PO-77"
+
+
+def test_server_error_on_submit_is_not_retried_and_says_it_may_exist():
+    http = order_api(submit=Resp(503, {"code": "INTERNAL_ERROR", "error": "boom"}))
+    p = plan(http, shipping_option="ups-ground")
+    with pytest.raises(SystemExit, match="MAY have been placed"):
+        ch.place_order(ch.CircuitHub(token="t", http=http), p, "1902.52")
+    assert len([c for c in http.calls if c["url"].endswith("/v1/orders")]) == 1
+
+
+def test_not_orderable_preview_cannot_be_placed():
+    http = order_api(orderable=False)
+    p = plan(http, shipping_option="ups-ground")
+    with pytest.raises(SystemExit, match="not orderable"):
+        ch.place_order(ch.CircuitHub(token="t", http=http), p, "1902.52")
+
+
+def test_engineering_sign_in_gets_the_full_access_hint():
+    http = order_api()
+    http.routes.insert(0, ("GET", re.compile(f"{API}/v1/shipping-addresses"),
+                           Resp(403, {"code": "INSUFFICIENT_SCOPE", "error": "no", "requiredScope": "ordering"})))
+    with pytest.raises(SystemExit, match="login --full"):
+        plan(http, shipping_option="ups-ground")
+
+
+def test_full_scope_names_every_scope():
+    assert set(ch.FULL_SCOPE.split()) == {"read", "design", "issues", "ordering", "billing"}

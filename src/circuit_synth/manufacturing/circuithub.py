@@ -18,9 +18,13 @@ that workflow:
   quote        quotes at the quantities asked, offers with ship dates,
                prices, blockers (named by designator) and checkout links
 
-Placing the order is left to CircuitHub's checkout page (each offer's
-`checkoutUrl`): it is a payment, and its address/payment choices belong to
-a person.
+  order        preview an offer with shipping, tax and payment, then place
+               it only when re-run with that exact total (--confirm-total).
+               Needs a Full access sign-in (`login --full`). Order
+               submissions are not idempotent, so a failed submit is never
+               retried: the order list is checked instead.
+
+Each offer's `checkoutUrl` remains the way to order from the browser.
 
 State:
   ~/.circuit_synth/circuithub.json   sign-in (client id, tokens), mode 0600
@@ -66,6 +70,9 @@ PROJECT_FILE = "circuithub.json"
 # the requested scope: "read design issues" is exactly Engineering (uploads,
 # BOM edits, quotes). "read design" alone offers only Read only.
 DEFAULT_SCOPE = "read design issues"
+# Naming every scope offers Full access (adds ordering + billing: shipping
+# addresses, order preview/placement, payment methods).
+FULL_SCOPE = "read design issues ordering billing"
 CLIENT_NAME = "circuit-synth"
 REDIRECT_PATH = "/callback"
 DEFAULT_PORT = 8765
@@ -884,6 +891,243 @@ def write_quotes_csv(quotes: list[dict], path: Path) -> None:
                             s.get("latest"), o.get("fabricationCountry") or "any",
                             p.get("manufacturingTotal"), p.get("manufacturingUnitPrice"),
                             o.get("checkoutUrl", "")])
+
+
+# -------------------------------------------------------------------- order
+
+def needs_full_access(err: CircuitHubError) -> bool:
+    return err.code == "INSUFFICIENT_SCOPE"
+
+
+FULL_ACCESS_HINT = "this needs a Full access sign-in: run `cs circuithub login --full` and choose Full access"
+
+
+def find_offer(hub: CircuitHub, revision_id: int, offer_id: int) -> tuple[dict, dict]:
+    """(quote, offer) for an offer of a current quote of the revision."""
+    quotes = hub.get("/v1/quotes", params={"revisionId": revision_id, "state": "current"}).get("quotes") or []
+    for quote in quotes:
+        for offer in quote.get("offers") or []:
+            if offer.get("id") == offer_id:
+                return quote, offer
+    raise SystemExit(
+        f"offer {offer_id} is not in a current quote of this revision (quotes expire after an hour); "
+        "run `cs circuithub quote` again and use an offer id it prints"
+    )
+
+
+def shipping_addresses(hub: CircuitHub, workspace: str) -> list[dict]:
+    return hub.get("/v1/shipping-addresses", params={"workspace": workspace}).get("shippingAddresses") or []
+
+
+def payment_methods(hub: CircuitHub, workspace: str) -> list[dict]:
+    """The workspace's payment methods (the reference lists the billing paths without /v1)."""
+    ws = urllib.parse.quote(workspace)
+    try:
+        body = hub.get(f"/v1/workspaces/{ws}/billing/payment-methods")
+    except CircuitHubError as err:
+        if err.status != 404:
+            raise
+        body = hub.get(f"/workspaces/{ws}/billing/payment-methods")
+    return body.get("paymentMethods") or []
+
+
+def address_label(a: dict) -> str:
+    parts = [a.get("name"), a.get("company"), a.get("street1"), a.get("city"), a.get("state"), a.get("countryCode")]
+    return ", ".join(p for p in parts if p)
+
+
+def payment_label(m: dict) -> str:
+    if m.get("type") == "card" or m.get("last4"):
+        return f"{m.get('brand', 'card')} ending {m.get('last4')}" + (" (default)" if m.get("isDefault") else "")
+    return f"{m.get('type')} {m.get('terms', '')}".strip() + (" (default)" if m.get("isDefault") else "")
+
+
+def pick(items: list[dict], wanted: Any, what: str, label: Callable[[dict], str], default: Callable[[dict], bool]) -> dict:
+    """The item with id `wanted`, else the only/default one; otherwise list and stop."""
+    if wanted not in (None, ""):
+        for item in items:
+            if str(item.get("id")) == str(wanted):
+                return item
+        raise SystemExit(f"no {what} with id {wanted}")
+    if len(items) == 1:
+        return items[0]
+    defaults = [i for i in items if default(i)]
+    if len(defaults) == 1:
+        return defaults[0]
+    if not items:
+        raise SystemExit(f"no {what} saved in this CircuitHub workspace; add one on circuithub.com (Settings)")
+    listing = "\n".join(f"  {i.get('id')}: {label(i)}" for i in items)
+    raise SystemExit(f"choose a {what} with its option:\n{listing}")
+
+
+def preview_report(preview: dict, offer: dict, quantity: int, address: dict, option: dict, method: dict) -> list[str]:
+    price = preview.get("price") or {}
+    payment = preview.get("payment") or {}
+    ship = offer.get("shipDate") or {}
+    out = [
+        f"order preview: {quantity} boards, offer {offer['id']} ({offer.get('service')}, "
+        f"{offer.get('fabricationCountry') or 'any'} fab, dispatch {ship.get('earliest')}"
+        + (f"..{ship['latest']}" if ship.get("latest") and ship.get("latest") != ship.get("earliest") else "") + ")",
+        f"  ship to:   {address_label(address)}",
+        f"  shipping:  {option.get('label')} {money(option.get('amount'))}",
+        f"  payment:   {payment_label(method)}",
+        f"  manufacturing {money(price.get('manufacturingSubtotal'))}",
+    ]
+    for d in price.get("discounts") or []:
+        out.append(f"  discount  {d.get('label') or d.get('type')} -{money(d.get('amount'))}")
+    out += [
+        f"  shipping  {money(price.get('shipping'))}",
+        f"  tax       {money(price.get('tax'))}" + (f" ({preview['taxStatus']})" if preview.get("taxStatus") else ""),
+        f"  TOTAL     {money(price.get('total'))}  (due now {money(payment.get('amountDueNow'))}"
+        + (f", later {money(payment.get('amountDueLater'))}" if payment.get("amountDueLater") not in (None, "0", "0.00") else "")
+        + ")",
+        f"  quote expires {preview.get('quoteExpiresAt')}",
+    ]
+    for b in preview.get("blockers") or []:
+        out.append(f"  blocker {b.get('code')}: {b.get('message')}")
+    return out
+
+
+@dataclass
+class OrderPlan:
+    workspace: str
+    quote: dict
+    offer: dict
+    address: dict
+    option: dict
+    method: dict
+    preview: dict
+
+    @property
+    def body(self) -> dict:
+        return {
+            "quoteId": self.quote["id"],
+            "offerId": self.offer["id"],
+            "shippingAddressId": self.address["id"],
+            "shippingOptionId": self.option["id"],
+            "paymentMethodId": self.method.get("id"),
+        }
+
+    @property
+    def total(self) -> str:
+        return str((self.preview.get("price") or {}).get("total"))
+
+
+def plan_order(
+    hub: CircuitHub,
+    workspace: str,
+    revision_id: int,
+    offer_id: int,
+    *,
+    address_id: Any = None,
+    shipping_option: Any = None,
+    payment_method: Any = None,
+) -> OrderPlan:
+    """Resolve the order's selections and preview it (creates and charges nothing)."""
+    quote, offer = find_offer(hub, revision_id, offer_id)
+    try:
+        address = pick(shipping_addresses(hub, workspace), address_id, "shipping address (--address)",
+                       address_label, lambda a: bool(a.get("isDefault")))
+        options = hub.post(
+            f"/v1/quotes/{quote['id']}/offers/{offer['id']}/shipping-options",
+            {"shippingAddressId": address["id"]},
+        ).get("shippingOptions") or []
+        if shipping_option in (None, ""):
+            listing = "\n".join(f"  {o['id']}: {o.get('label')} {money(o.get('amount'))}" for o in options)
+            raise SystemExit(f"choose a shipping option with --shipping:\n{listing}")
+        option = pick(options, shipping_option, "shipping option (--shipping)", lambda o: o.get("label", ""), lambda o: False)
+        method = pick(payment_methods(hub, workspace), payment_method, "payment method (--payment)",
+                      payment_label, lambda m: bool(m.get("isDefault")))
+        plan = OrderPlan(workspace, quote, offer, address, option, method, {})
+        plan.preview = hub.post("/v1/orders/preview", plan.body, params={"workspace": workspace}, timeout=120)
+    except CircuitHubError as err:
+        if needs_full_access(err):
+            raise SystemExit(FULL_ACCESS_HINT) from err
+        raise
+    return plan
+
+
+def place_order(
+    hub: CircuitHub,
+    plan: OrderPlan,
+    confirm_total: str,
+    *,
+    po_number: str = "",
+) -> dict:
+    """Submit the previewed order, only for the exact total the person confirmed.
+
+    Never retried: CircuitHub order submissions are not idempotent. On a
+    timeout or server error the caller must list orders before trying again.
+    """
+    if not plan.preview.get("orderable"):
+        raise SystemExit("CircuitHub says this order is not orderable (see blockers above)")
+    try:
+        if Decimal(str(confirm_total).replace("$", "").replace(",", "")) != Decimal(plan.total):
+            raise SystemExit(f"--confirm-total {confirm_total} does not match the previewed total {plan.total}; nothing ordered")
+    except ArithmeticError as err:
+        raise SystemExit(f"--confirm-total {confirm_total!r} is not an amount") from err
+    body = {**plan.body, "expectedTotal": plan.total}
+    if (plan.offer.get("shipDate") or {}).get("earliest"):
+        body["expectedShipDate"] = plan.offer["shipDate"]["earliest"]
+    if po_number:
+        body["poNumber"] = po_number
+    try:
+        resp = hub.http.request(
+            "POST",
+            f"{api_url()}/v1/orders",
+            params={"workspace": plan.workspace},
+            json=body,
+            headers={"Authorization": f"Bearer {hub.token()}", "Accept": "application/json"},
+            timeout=180,
+        )
+    except requests.RequestException as err:
+        raise SystemExit(
+            f"order submit did not complete ({err.__class__.__name__}); it MAY have been placed. "
+            "Do not resubmit: check `cs circuithub orders` first"
+        ) from err
+    if resp.status_code >= 500:
+        raise SystemExit(
+            f"order submit failed with {resp.status_code}; it MAY have been placed. "
+            "Do not resubmit: check `cs circuithub orders` first"
+        )
+    if not resp.ok:
+        err = _error(resp)
+        if needs_full_access(err):
+            raise SystemExit(FULL_ACCESS_HINT) from err
+        hints = {
+            "TOTAL_CHANGED": "the total changed since the preview; preview again",
+            "SHIP_DATE_CHANGED": "the ship date changed; quote and preview again",
+            "QUOTE_EXPIRED": "the quote expired; quote and preview again",
+            "ORDER_NOT_ORDERABLE": "CircuitHub will not take this order (see the preview's blockers)",
+            "PAYMENT_FAILED": "the payment method was declined; nothing was ordered",
+        }
+        raise SystemExit(f"order refused: {err}" + (f" - {hints[err.code]}" if err.code in hints else ""))
+    return resp.json()
+
+
+def record_order(layout_dir: Path, order: dict, plan: OrderPlan) -> None:
+    project = load_project(layout_dir)
+    project.setdefault("orders", []).append(
+        {
+            "orderId": order.get("id"),
+            "revisionId": plan.quote.get("revisionId"),
+            "quantity": plan.quote.get("quantity"),
+            "offer": plan.offer.get("service"),
+            "total": plan.total,
+            "poNumber": order.get("poNumber") or "",
+            "placed": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+    )
+    save_project(layout_dir, project)
+
+
+def order_line(o: dict) -> str:
+    when = o.get("shippedDate") or o.get("estimatedShippingDate") or o.get("quotedShippingDate") or ""
+    track = f" tracking {o['trackingNumber']}" if o.get("trackingNumber") else ""
+    return (
+        f"{o.get('id'):>8}  {o.get('status', ''):<12} {o.get('projectName', '')} rev {o.get('revisionNumber')} "
+        f"x{o.get('quantity')}  {money(o.get('value'))}  {o.get('paymentStatus', '')}  ship {when}{track}"
+    )
 
 
 def login_flow(scope: str, port: int, listen: bool, timeout: float, log: Callable[[str], None] = print) -> bool:

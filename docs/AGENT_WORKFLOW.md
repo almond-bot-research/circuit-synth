@@ -148,6 +148,10 @@ cs circuithub status  <project_dir> <build>           # import, board, unresolve
 cs circuithub resolve <project_dir> <build> [--dry-run]
 cs circuithub board   <project_dir> <build>           # re-apply circuithub.json "board"
 cs circuithub quote   <project_dir> <build> --qty 5 --qty 10 [--csv out.csv]
+cs circuithub order   <project_dir> <build> --offer <id> [--shipping <id>]  # preview only
+cs circuithub order   ... --confirm-total <TOTAL> [--po <PO>]               # places it
+cs circuithub orders  <project_dir>                    # status, tracking
+cs circuithub addresses --workspace <slug>
 ```
 
 `upload` sends the fab package `cs pcb fab` wrote (refused when
@@ -173,12 +177,25 @@ revision must keep its project's.
 exact MPN match from the same manufacturer; the rest are listed to pick
 by hand. `quote` prints each offer (service, dispatch date, origin,
 manufacturing total, per-board price, discounts), blockers by designator,
-design feedback, and the offer's checkout link. Orders are placed from
-that link: payment, address and shipping are a person's choices, and
-CircuitHub order submissions are not idempotent. Quotes expire after an
+design feedback, and the offer's checkout link. Quotes expire after an
 hour or at the day's order cutoff.
 
-Sign-in tokens live in `~/.circuit_synth/circuithub.json` (mode 0600).
+`order` needs a Full access sign-in (`cs circuithub login --full`) and a
+shipping address and payment method saved in the CircuitHub workspace
+(cards are added on circuithub.com; the API cannot take card numbers).
+Without `--confirm-total` it only previews: offer, address, shipping
+option, payment method, shipping, tax and total; nothing is created or
+charged. With `--confirm-total <TOTAL>` matching the preview exactly, it
+submits once with that expected total and the offer's ship date, and
+records the order in `circuithub.json`. A submit is never retried: order
+submissions are not idempotent, so after a timeout or 5xx the order may
+exist; check `cs circuithub orders` before trying again. The checkout link
+stays the browser alternative.
+
+The default sign-in asks for Engineering (`read design issues`): upload,
+BOM, board, quote. `login --full` asks for every scope, which is what the
+sign-in page needs to offer Full access (ordering, billing). Sign-in
+tokens live in `~/.circuit_synth/circuithub.json` (mode 0600).
 Access tokens last an hour and refresh tokens rotate, so refreshes are
 serialised with a lock file. On a headless machine, open the printed URL
 anywhere, then copy the `127.0.0.1` URL the browser lands on (the page

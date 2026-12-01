@@ -137,6 +137,72 @@ MOUSER_API_KEY=...          # https://www.mouser.com/api-hub
 Missing credentials degrade gracefully (the affected distributor is skipped
 with a warning). Never commit credentials to a repo.
 
+## CircuitHub (fab + assembly through its API)
+
+```bash
+cs circuithub login                                   # browser sign-in (OAuth + PKCE)
+cs circuithub workspaces
+cs circuithub upload <project_dir> <build> --workspace <slug> \
+    --export-classification NotExportControlled       # first upload; recorded after
+cs circuithub status  <project_dir> <build>           # import, board, unresolved BOM lines
+cs circuithub resolve <project_dir> <build> [--dry-run]
+cs circuithub board   <project_dir> <build>           # re-apply circuithub.json "board"
+cs circuithub quote   <project_dir> <build> --qty 5 --qty 10 [--csv out.csv]
+cs circuithub order   <project_dir> <build> --offer <id> [--shipping <id>]  # preview only
+cs circuithub order   ... --confirm-total <TOTAL> [--po <PO>]               # places it
+cs circuithub orders  <project_dir>                    # status, tracking
+cs circuithub addresses --workspace <slug>
+```
+
+`upload` sends the fab package `cs pcb fab` wrote (refused when
+`fab/<build>.kicad_pcb` differs from the board, i.e. the package is
+stale): `fab/<build>.xml` (IPC-2581; `--source kicad` sends the
+`.kicad_pro`/`.kicad_pcb`/`.kicad_sch` sources instead) plus a BOM CSV in
+CircuitHub's column names (`Reference Designators`, `Manufacturer Part
+Number`, `Supplier Part Number`, `DNP`, ...). DNP parts and footprints with
+no MPN (fiducials, mounting holes, logos) go in as `DNP` lines; after the
+import their placements are checked and set not-fitted through the API.
+The board settings in `<project_dir>/circuithub.json` (`"board"`, PATCH
+field names from CircuitHub's board guide; `{"surfaceFinish": "ENIG"}` by
+default) are applied to every new revision.
+
+`<project_dir>/circuithub.json` records the workspace, project id, export
+classification and every uploaded revision with the board's SHA-256;
+commit it, so the next upload becomes a revision of the same project and
+`quote` warns when the board changed after the upload. The export
+classification is the design owner's call (CircuitHub refuses ITAR); a
+revision must keep its project's.
+
+`resolve` chooses a CircuitHub part for an unresolved BOM line only on an
+exact MPN match from the same manufacturer; the rest are listed to pick
+by hand. `quote` prints each offer (service, dispatch date, origin,
+manufacturing total, per-board price, discounts), blockers by designator,
+design feedback, and the offer's checkout link. Quotes expire after an
+hour or at the day's order cutoff.
+
+`order` needs a Full access sign-in (`cs circuithub login --full`) and a
+shipping address and payment method saved in the CircuitHub workspace
+(cards are added on circuithub.com; the API cannot take card numbers).
+Without `--confirm-total` it only previews: offer, address, shipping
+option, payment method, shipping, tax and total; nothing is created or
+charged. With `--confirm-total <TOTAL>` matching the preview exactly, it
+submits once with that expected total and the offer's ship date, and
+records the order in `circuithub.json`. A submit is never retried: order
+submissions are not idempotent, so after a timeout or 5xx the order may
+exist; check `cs circuithub orders` before trying again. The checkout link
+stays the browser alternative.
+
+The default sign-in asks for Engineering (`read design issues`): upload,
+BOM, board, quote. `login --full` asks for every scope, which is what the
+sign-in page needs to offer Full access (ordering, billing). Sign-in
+tokens live in `~/.circuit_synth/circuithub.json` (mode 0600).
+Access tokens last an hour and refresh tokens rotate, so refreshes are
+serialised with a lock file. On a headless machine, open the printed URL
+anywhere, then copy the `127.0.0.1` URL the browser lands on (the page
+may not load) into `cs circuithub login --finish '<url>'`, or forward the
+port (`ssh -L 8765:127.0.0.1:8765`). `CIRCUITHUB_TOKEN` overrides the
+stored sign-in.
+
 ## Standard library and part conventions
 
 - `circuit_synth/library/footprints/` ships generic passives (`R0603`,

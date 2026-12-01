@@ -507,3 +507,12 @@ def test_classification_body():
         ch.classification_body("ECCN")
     with pytest.raises(SystemExit):
         ch.classification_body("ITAR")
+
+
+def test_bom_columns_assumption_is_one_readable_line():
+    item = {"tag": "BomColumnsRead", "contents": {"file": {"filename": "default-bom.csv"}, "header": {"header": {
+        "dnp": {"content": "DNP", "index": 7}, "fitted": None,
+        "manufacturerPartNumber": {"content": "Manufacturer Part Number", "index": 4}}}}}
+    assert ch.describe_assumption(item) == (
+        "default-bom.csv: read columns DNP->dnp, Manufacturer Part Number->manufacturerPartNumber"
+    )

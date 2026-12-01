@@ -468,7 +468,7 @@ def circuithub_upload(project_dir: str, build_name: str, workspace: str, classif
     )
     click.echo(f"  revision {result.revision_number} imported: {result.web_url}")
     for a in result.assumptions:
-        click.echo(f"  assumption: {a if isinstance(a, str) else json.dumps(a)}")
+        click.echo(f"  assumption: {ch.describe_assumption(a)}")
     ch.sync_dnp(hub, result.project_id, ch.wanted_dnp(layout, build_name))
     board = ch.apply_board(hub, result.revision_id, ch.load_project(layout).get("board") or {})
     for line in ch.board_summary(board):

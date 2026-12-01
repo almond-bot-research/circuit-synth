@@ -819,6 +819,19 @@ def money(value: Any) -> str:
     return f"${Decimal(str(value)):,.2f}"
 
 
+def describe_assumption(item: Any) -> str:
+    """One line for an import assumption (BomColumnsRead gets its column map)."""
+    if not isinstance(item, dict):
+        return str(item)
+    if item.get("tag") == "BomColumnsRead":
+        contents = item.get("contents") or {}
+        header = (contents.get("header") or {}).get("header") or {}
+        read = [f"{col['content']}->{name}" for name, col in header.items() if isinstance(col, dict)]
+        name = (contents.get("file") or {}).get("filename", "BOM")
+        return f"{name}: read columns {', '.join(read)}"
+    return f"{item.get('tag', '?')}: {json.dumps(item.get('contents'))[:300]}"
+
+
 def quote_report(quote: dict, bom: dict | None = None) -> list[str]:
     by_line = {line["id"]: line for line in (bom or {}).get("bomLines") or []}
     out = [
@@ -827,7 +840,7 @@ def quote_report(quote: dict, bom: dict | None = None) -> list[str]:
     ]
     offers = quote.get("offers") or []
     if offers:
-        out.append(f"  {'OFFER':>8}  {'SERVICE':<12} {'SHIPS':<23} {'ORIGIN':<6} {'TOTAL':>12} {'PER BOARD':>10}")
+        out.append(f"  {'OFFER':>10}  {'SERVICE':<9} {'SHIPS':<23} {'ORIGIN':<6} {'TOTAL':>12} {'PER BOARD':>10}")
     for offer in offers:
         price = offer.get("price") or {}
         ship = offer.get("shipDate") or {}
@@ -835,14 +848,14 @@ def quote_report(quote: dict, bom: dict | None = None) -> list[str]:
         if ship.get("latest") and ship.get("latest") != when:
             when = f"{when}..{ship['latest']}"
         out.append(
-            f"  {offer['id']:>8}  {offer.get('service', ''):<12} {when:<23} "
+            f"  {offer['id']:>10}  {offer.get('service', ''):<9} {when:<23} "
             f"{offer.get('fabricationCountry') or 'any':<6} {money(price.get('manufacturingTotal')):>12} "
             f"{money(price.get('manufacturingUnitPrice')):>10}"
         )
         for disc in price.get("discounts") or []:
-            out.append(f"            discount: {disc.get('label') or disc.get('type')} -{money(disc.get('amount'))}")
+            out.append(f"              discount: {disc.get('label') or disc.get('type')} -{money(disc.get('amount'))}")
         if offer.get("checkoutUrl"):
-            out.append(f"            checkout: {offer['checkoutUrl']}")
+            out.append(f"              checkout: {offer['checkoutUrl']}")
     if offers:
         out.append("  totals exclude shipping and tax; ship dates are CircuitHub dispatch dates")
     for blocker in quote.get("blockers") or []:

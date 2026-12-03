@@ -364,6 +364,10 @@ def test_cli_models():
     assert result.exit_code == 0
     for name in (
         "LM74800",
+        "LTC4364-1",
+        "LTC4364-2",
+        "ISC044N15NM6",
+        "SMDJ64CA",
         "LM5148",
         "TPS56C215",
         "TLV62585",

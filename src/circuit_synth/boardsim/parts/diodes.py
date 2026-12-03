@@ -148,6 +148,47 @@ class BAV70(Diode):
 
 
 @register
+class BAV21W(Diode):
+    name = "BAV21W"
+    mpn = ("BAV21W*",)
+    doc = "Micro Commercial Components BAV19W, BAV20W, BAV21W data sheet, Rev. 3-6 (06/17/2021)"
+    summary = "250 V, 200 mA switching diode (SOD-123)"
+    fidelity = DISCRETE_FIDELITY
+    ratings = {
+        "vr_max": 200,  # continuous reverse voltage; 250 V repetitive peak, 141 V RMS
+        "vrrm": 250,
+        "if_max": 0.2,  # average rectified current; 250 mA DC, 625 mA repetitive peak
+        "ifsm": 1.0,  # t < 1 s
+        "vf": [
+            (100e-3, 0.95, 1.0),
+            (200e-3, None, 1.25),
+        ],  # (A, typ from Fig. 1 read by eye +/-0.03 V, max from the table)
+        "cj": 1.5e-12,  # typ at VR = 0 V
+        "ptot_max": 0.41,
+        "rth_ja": 305.0,
+        # Reverse leakage: Fig. 2 (typical, read by eye) rises from 2.5 nA at 10 % of the rated voltage to
+        # 7 nA at 100 % at 25 degC, and from 60 nA to 120 nA at 100 degC; the table's maxima are 100 nA at
+        # 200 V, 25 degC and 15 uA at 200 V, Tj = 100 degC.
+        "leak": (2.5e-9, 7e-9, 100e-9),
+        "leak_v": 200.0,
+        "leak_hot": (100.0, 100e-9),
+    }
+    pairs = (("A", "K"),)
+    # Fig. 1 (typical, 25 degC, read by eye): 1 mA at 0.62 V, 10 mA at 0.75 V, 100 mA at 0.95 V.  The slope
+    # between the first two is 5.6 Ohm at 10 mA; the table has 5 Ohm typical there.  At 200 mA the model
+    # reads 1.06 V (1.25 V maximum).  Recovery: 50 ns maximum, taken as the transit time.  The fitted
+    # saturation current is 17 nA, more than the typical leakage: at the high corner the model leaks
+    # 119 nA at 200 V (the 100 nA resistor beside the junction, plus the junction, plus gmin).
+    diode = fit_diode(
+        [(1e-3, 0.62), (10e-3, 0.75), (100e-3, 0.95)],
+        cj=1.5e-12,
+        bv=275.0,
+        ibv=1e-4,
+        tt=50e-9,
+    )
+
+
+@register
 class BZT52C12(Diode):
     name = "BZT52C12"
     mpn = ("BZT52C12*",)
@@ -184,6 +225,57 @@ class BZT52C12(Diode):
         deck.add(
             f"D{part.ref} {deck.node(_pin_net(part, 'A'))} {deck.node(_pin_net(part, 'K'))} {name}"
         )
+
+
+@register
+class MMSZ5266B(Diode):
+    name = "MMSZ5266B"
+    mpn = ("MMSZ5266B*", "SZMMSZ5266B*")
+    doc = "onsemi MMSZ5221BT1/D (MMSZ52xxxT1G, SZMMSZ52xxxT1G series), Rev. 17, March 2024"
+    summary = "68 V, 500 mW zener diode (SOD-123)"
+    fidelity = DISCRETE_FIDELITY
+    ratings = {
+        "vz": (
+            64.6,
+            68.0,
+            71.4,
+        ),  # at IZT = 1.8 mA, junction in thermal equilibrium at TL = 30 degC
+        "izt": 1.8e-3,
+        "zzt_max": 230.0,  # at IZT; 1600 Ohm max at 0.25 mA
+        "ir_max": 0.1e-6,  # at 52 V
+        "vf_max": 0.9,  # at 10 mA
+        "ptot_max": 0.5,  # TL = 75 degC; 6.7 mW/degC above
+        "rth_ja": 340.0,
+    }
+    pairs = (("A", "K"),)
+    # Two branches, because one SPICE diode has one series resistance for both directions.
+    # Breakdown: Fig. 5 (typical dynamic impedance, read by eye at 68 V) has 190 Ohm at 1 mA, 90 Ohm at
+    # 5 mA and 60 to 65 Ohm at 20 mA.  A knee of nbv = 5 (129 mV / I) in series with 60 Ohm gives 189,
+    # 86 and 66 Ohm there, and 132 Ohm at the 1.8 mA test current (230 Ohm maximum).  At 16 mA the model
+    # stands 1.1 V above VZ.  Capacitance: Fig. 7, about 35 pF at 0 V for this voltage.
+    # VZ is the table's, taken with the junction in thermal equilibrium; a pulse of 10 ms reads 2.7 %
+    # lower on the part (Fig. 11), and the model does not warm (pindata/mmsz5266b.py).
+    # Forward: Fig. 6 (typical, 25 degC, the 75 V part): 1 mA at 0.70 V, 10 mA at 0.77 V, 100 mA at 0.88 V.
+    diode = fit_diode([(1e-3, 0.70), (10e-3, 0.77), (100e-3, 0.88)], cj=35e-12)
+    breakdown = {
+        "is": 1e-30,
+        "n": 1.0,
+        "rs": 60.0,
+        "bv": 68.0,
+        "ibv": 1.8e-3,
+        "nbv": 5.0,
+    }
+
+    def spice(self, part: Part, deck: Any) -> None:
+        from .discrete import _fmt_model, _pin_net
+
+        z = dict(self.breakdown)
+        z["bv"] = deck.p(part, "vz") - z["ibv"] * z["rs"]  # VZ at the test current
+        name = f"{self.name}_{part.ref}".lower()
+        deck.model(name, _fmt_model("d", self.diode))
+        deck.model(f"{name}_z", _fmt_model("d", z))
+        a, k = (deck.node(_pin_net(part, pin)) for pin in ("A", "K"))
+        deck.add(f"D{part.ref} {a} {k} {name}", f"D{part.ref}_z {a} {k} {name}_z")
 
 
 @register
@@ -275,6 +367,47 @@ class SMDJ36CA(Diode):
     # 2 nF at 0 V and 0.6 nF at 36 V.
     diode = fit_diode(
         [(1e-3, 0.60), (1.0, 0.85)], cj=4.0e-9, bv=42.1 - 0.6, ibv=1e-3, r_bv=0.135
+    )
+
+
+@register
+class SMDJ64CA(Diode):
+    name = "SMDJ64CA"
+    mpn = ("SMDJ64CA*",)
+    doc = "Littelfuse SMDJ Series TVS Diodes data sheet (SMDJ64CA), revised 10/29/20"
+    summary = "64 V stand-off, 3000 W bidirectional TVS (SMC)"
+    fidelity = DISCRETE_FIDELITY
+    ratings = {
+        "vrwm": 64.0,
+        "vz": (71.1, 74.85, 78.6),  # VBR at 1 mA; no typical stated, the middle is used
+        "vclamp": 103.0,  # max at IPP, 10/1000 us
+        "ipp": 29.1,  # 10/1000 us
+        "ppp": 3000.0,  # 10/1000 us, single die
+        "vclamp_8_20": 133.07,  # max at IPP, 8/20 us
+        "ipp_8_20": 145.5,  # 8/20 us
+        "pd_max": 6.5,  # steady state on an infinite heat sink, TL = 50 degC
+        "ir_max": 2e-6,  # at 64 V
+        "vbr_tempco_max": 1.04e-3,  # per degC: the table's maximum, 0.104 %/degC
+    }
+    bidirectional = True
+    pairs = (("A", "K"),)
+    # Two junctions back to back and the slope from the 10/1000 us maxima, as the SMDJ36CA and for the
+    # reasons given there: (103.0 V - 78.6 V) / 29.1 A = 0.838 Ohm, split over the two junctions.  Most
+    # of that rise is heat (a 1 ms pulse at the rating warms the junction by 200 degC and more), so for
+    # a pulse of microseconds the model reads high: the data sheet's 8/20 us point is 133.07 V at
+    # 145.5 A, 0.374 Ohm from the highest breakdown voltage, and at 145.5 A this model reads about
+    # 200 V.  A row that passes with it passes with margin.
+    #
+    # Temperature: the breakdown voltage moves with the deck's temperature by the table's maximum
+    # coefficient, 0.104 %/degC (ratings["vbr_tempco_max"], applied by Diode.spice): 71.1 V becomes
+    # 66.1 V at -40 degC and 78.6 V becomes 86.6 V at 125 degC, both counted from the simulator's 27 degC
+    # (the table is at 25 degC: 0.2 % apart).  The junction's own heating during a pulse is not modelled.
+    #
+    # Capacitance: Fig. 5 (typical, read by eye) has about 1.1 nF at 0 V and about 0.45 nF at the
+    # stand-off voltage for a bidirectional part of this breakdown voltage.  Two junctions of 2.2 nF in
+    # series are 1.1 nF at 0 V and 0.28 nF at 64 V.
+    diode = fit_diode(
+        [(1e-3, 0.60), (1.0, 0.85)], cj=2.2e-9, bv=74.85 - 0.6, ibv=1e-3, r_bv=0.419
     )
 
 

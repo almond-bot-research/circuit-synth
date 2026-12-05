@@ -436,8 +436,10 @@ class Diode(PartModel):
 
     ``ratings``: ``vr_max`` (reverse voltage), ``if_max``, ``vf`` (list of
     (current, typ, max) points), ``cj``, and for zeners and TVS ``vz``
-    (min, typ, max) at ``izt`` plus ``vclamp`` at ``ipp``.  ``pairs`` lists
-    the (anode pin, cathode pin) of every junction in the package.
+    (min, typ, max) at ``izt`` plus ``vclamp`` at ``ipp``, and optionally
+    ``vbr_tempco_max`` (per degC: the breakdown voltage then follows the
+    deck's temperature).  ``pairs`` lists the (anode pin, cathode pin) of
+    every junction in the package.
     """
 
     kind = "diode"
@@ -644,6 +646,11 @@ class Diode(PartModel):
         if "vz" in self.ratings:
             vz = deck.p(part, "vz")
             params["bv"] = params["bv"] + (vz - self.params["vz"].typ)
+        tempco = self.ratings.get("vbr_tempco_max")
+        if tempco and "bv" in params:
+            # The breakdown voltage follows the deck's temperature.  ngspice: BV(T) = BV - tcv x (T - Tnom),
+            # in V/degC, so a breakdown voltage that rises with temperature has a negative tcv.
+            params["tcv"] = -tempco * params["bv"]
         name = f"{self.name}_{part.ref}".lower().replace("-", "_")
         deck.model(name, _fmt_model("d", params))
         leak = deck.p(part, "leak") if "leak" in self.ratings else 0.0

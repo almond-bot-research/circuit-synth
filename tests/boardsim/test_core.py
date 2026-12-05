@@ -313,6 +313,11 @@ def test_bias_curves_start_at_the_full_value_and_only_fall_to_the_rated_voltage(
         ("CL10A106MP8NNNC", 1.8, 7.114),
         ("CL10A106MP8NNNC", 1.2, 8.479),
         ("CL10A106MP8NNNC", 5.0, 2.829),
+        # the Jetson carriers' supply alternates (2026-12-04): 22 uF 0603 on 3.3 V and 5 V, 10 uF 0603 on 1.8 V and 5 V
+        ("GRM187R61A226ME15D", 3.3, 8.914),
+        ("GRM187R61A226ME15D", 5.0, 5.551),
+        ("CC0603KRX5R6BB106", 1.8, 8.149),
+        ("CC0603KRX5R6BB106", 5.0, 3.739),
     ],
 )
 def test_capacitance_left_under_bias(mpn, volts, left):

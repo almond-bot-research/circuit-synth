@@ -398,3 +398,113 @@ class AO3400A(Mosfet):
         rg=3.0,
         vsd=(0.7, 1.0),
     )
+
+
+@register
+class ISC044N15NM6(Mosfet):
+    name = "ISC044N15NM6"
+    mpn = ("ISC044N15NM6*",)
+    doc = "Infineon ISC044N15NM6 Final datasheet, Revision 2.0, 2024-04-23"
+    summary = "150 V, 4.4 mOhm N-channel power MOSFET (PG-TSON-8)"
+    fidelity = DISCRETE_FIDELITY
+    ratings = {
+        "vds_max": 150,  # Table 1; V(BR)DSS min at 1 mA (Table 4)
+        "vgs_max": 20,  # Table 2
+        "vgs_th": (3.0, 3.5, 4.0),  # Table 4: VDS = VGS, ID = 140 uA
+        "vgs_th_id": 140e-6,
+        "vgs_drive": 8.0,  # lowest VGS with a specified RDS(on) (Table 4: 4.3 mOhm typ, 5.1 mOhm max at 8 V, 25 A)
+        "rds_on": 3.8e-3,  # typ at VGS = 10 V, ID = 50 A; 4.4 mOhm max
+        "rds_on_max": 4.4e-3,
+        "ciss": 3900e-12,  # Table 5, VDS = 75 V; 5100 pF max
+        "ciss_max": 5100e-12,
+        "coss": 1200e-12,  # 1600 pF max
+        "crss": 16e-12,  # 24 pF max
+        "qg": 55e-9,  # Table 6: 0 to 10 V at 75 V, 25 A; 72 nC max
+        "v_plateau": 5.3,  # Table 6, at 25 A
+        "gfs": 97.0,  # typ at ID = 50 A (48 S min)
+        "ptot_max": 250.0,  # TC = 25 degC
+        "tj_max": 175.0,  # Table 2
+        "rth_jc": 0.59,  # K/W max, Table 3 (no typical stated)
+        "eas_max": 1050e-3,  # ID = 15 A, RGS = 25 Ohm
+        "id_pulse_max": 624.0,
+        # Diagram 3, safe operating area: TC = 25 degC, single pulse.  (VDS V, ID A): the vertices of the
+        # curves in the vector paths of the data sheet's PDF page; the curves are straight lines between
+        # them on the diagram's log-log axes (worst deviation of these points from the paths 0.03 %; the
+        # axes were calibrated on the frame, 1 V to 1000 V and 10 mA to 1000 A).  Below each first point
+        # the diagram follows its RDS(on) line (10.2 mOhm).
+        "soa": {
+            "tc": 25.0,
+            "source": "Diagram 3 (safe operating area), TC = 25 degC, single pulse; points taken from the PDF's vector paths, +/-2 %",
+            "curves": {
+                1e-6: [(6.39, 624), (85.7, 624), (92.3, 602), (150, 371)],
+                1e-5: [
+                    (6.39, 624),
+                    (15.6, 624),
+                    (16.8, 615),
+                    (115, 89.3),
+                    (124, 81.4),
+                    (150, 55.8),
+                ],
+                1e-4: [
+                    (5.12, 500),
+                    (5.51, 525),
+                    (32.7, 88.6),
+                    (35.2, 80.3),
+                    (150, 4.42),
+                ],
+                1e-3: [
+                    (2.83, 276),
+                    (3.04, 287),
+                    (9.97, 87.6),
+                    (10.7, 80.4),
+                    (150, 0.412),
+                ],
+                1e-2: [(1.81, 176), (3.8, 83.6), (4.09, 74.8), (150, 0.0557)],
+                "dc": [
+                    (1.56, 153),
+                    (1.68, 149),
+                    (3.04, 82.2),
+                    (3.28, 72.9),
+                    (150, 0.0348),
+                ],
+            },
+        },
+        # Diagram 4, maximum transient thermal impedance junction to case, single pulse: (tp s, ZthJC K/W),
+        # from the same vector paths.  The curve is flat from 48 ms on.
+        "zth_jc": [
+            (1e-6, 0.0027),
+            (1e-5, 0.0146),
+            (1e-4, 0.0518),
+            (1e-3, 0.172),
+            (1e-2, 0.471),
+            (4.79e-2, 0.599),
+            (1e-1, 0.6),
+            (1.0, 0.6),
+        ],
+    }
+    # Fit: kp and vto from the typical transfer curve (Diagram 7, 25 degC): 19.9 A at 5.3 V, 33.8 A at
+    # 5.5 V, 85.0 A at 6.0 V, 157 A at 6.5 V, 249 A at 7.0 V lie on sqrt(ID) = 6.75 x (VGS - 4.63), i.e.
+    # kp = 91 A/V^2 (gfs 60 S at 19.9 A; Table 4 has 97 S typ at 50 A, where the square law has 95 S);
+    # ksubthres from 140 uA at 3.5 V.  Between the threshold and 5 V the model carries more than the
+    # typical curve (0.48 A at 4.5 V where the curve has 0.21 A, 3.0 A at 4.8 V where it has 1.66 A):
+    # the gate voltage it needs for a current of amps is up to 0.15 V low there.  At an 8 V gate the
+    # model has 5.0 mOhm where the data sheet has 4.3 mOhm typ and 5.1 mOhm max: the model is for gates
+    # driven to 10 V and for the linear region, not for RDS(on) at a low gate voltage.  The gate-drain
+    # capacitance is that of fit_vdmos (16 pF, rising to 160 pF at no drain voltage); Diagram 11 has
+    # 16.5 pF at 75 V, 48 pF at 40 V, 152 pF at 20 V and 582 pF at 1 V, so what a fast edge on the
+    # drain couples into the gate at a low drain voltage is understated.
+    vdmos = fit_vdmos(
+        vth=3.5,
+        i_th=140e-6,
+        gfs=60.2,
+        i_gfs=19.9,
+        v_plateau=5.3,
+        rds_on=3.8e-3,
+        vgs_on=10,
+        ciss=3900e-12,
+        coss=1200e-12,
+        crss=16e-12,
+        v_cap=75,
+        rg=0.86,
+        vsd=(0.83, 50),
+    )

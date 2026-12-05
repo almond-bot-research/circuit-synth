@@ -154,4 +154,48 @@ BUCK_12V = [
     h.part("R16", "13.3kΩ ±1%", "buck_12v.r_comp", {"1": "/buck_12v/COMP", "2": "/buck_12v/COMP_RC"}, mpn="RC0603FR-0713K3L"),
     h.part("U3", "LM5148", "buck_12v.ctrl", {"15": ("CBOOT", "/buck_12v/BOOT"), "3": ("CNFG", "/buck_12v/CNFG"), "5": ("EXTCOMP", "/buck_12v/COMP"), "6": ("FB", "/buck_12v/FB"), "13": ("HO", "/buck_12v/HO"), "20": ("ISNS+", "/buck_12v/ISNS"), "11": ("LO", "/buck_12v/LO"), "4": ("RT", "/buck_12v/RT"), "14": ("SW", "/buck_12v/SW"), "9": ("VCC", "/buck_12v/VCC_DRV"), "8": ("VDDA", "/buck_12v/VDDA_CTRL"), "12": ("VIN", "/buck_12v/VIN_CTRL"), "1": ("NC", "GND"), "10": ("PGND", "GND"), "16": ("VCCX", "GND"), "18": ("PFM/SYNC", "GND"), "2": ("NC", "GND"), "22": ("NC", "GND"), "23": ("NC", "GND"), "24": ("NC", "GND"), "25": ("EP", "GND"), "7": ("AGND", "GND"), "19": ("EN", "MAIN_EN"), "21": ("VOUT", "V12"), "17": ("PG/SYNCOUT", "V12_NFLT")}, mpn="LM5148RGYR"),
 ]
+# LTC4364-2 surge stopper with ideal diode for an 18 to 60 V input: reverse-polarity FET (Q33) with its NPN / zener
+# turn-off, pass FET (Q35) with a slew capacitor behind 1 kOhm, ideal-diode FET (Q36), 1 mOhm shunt, 68 V zener on VCC.
+# The enable net is driven from outside the block.
+SURGE_STOPPER = [
+    h.part("C1", "100nF ±10% 250V X7R", "input_protection.c_in", {"2": "GND", "1": "VIN"}, mpn="C1206C104KARACTU"),
+    h.part("C5", "470nF ±10% 100V X7R", "input_protection.c_gate", {"1": "/input_protection/GATE_SLEW", "2": "GND"}, mpn="C1206C474K1RACTU"),
+    h.part("C331", "100nF ±10% 100V X7R", "input_protection.c_vcc", {"1": "/input_protection/VCC", "2": "GND"}, mpn="CC0603KRX7R0BB104"),
+    h.part("C332", "3.3nF ±10% 50V X7R", "input_protection.c_tmr", {"1": "/input_protection/TMR", "2": "GND"}, mpn="CC0603KRX7R9BB332"),
+    h.part("D1", "SMDJ64CA", "input_protection.tvs_in", {"2": ("A", "GND"), "1": ("K", "VIN")}, mpn="SMDJ64CA"),
+    h.part("D2", "BZT52C12", "input_protection.d_gate", {"1": ("K", "/input_protection/HGATE"), "2": ("A", "/input_protection/SOURCE")}, mpn="BZT52C12Q-13-F"),
+    h.part("D28", "BZT52C12", "input_protection.d_rev_gs", {"1": ("K", "/input_protection/REV_GATE"), "2": ("A", "VIN")}, mpn="BZT52C12Q-13-F"),
+    h.part("D29", "BAV21W", "input_protection.d_rev_g", {"1": ("K", "/input_protection/REV_GATE_R"), "2": ("A", "/input_protection/HGATE")}, mpn="BAV21W-TP"),
+    h.part("D30", "BAV21W", "input_protection.d_hgate_gnd", {"1": ("K", "/input_protection/HGATE"), "2": ("A", "GND")}, mpn="BAV21W-TP"),
+    h.part("D31", "BAV21W", "input_protection.d_rev_b", {"1": ("K", "/input_protection/REV_BASE"), "2": ("A", "/input_protection/REV_BASE_R")}, mpn="BAV21W-TP"),
+    h.part("D32", "MMSZ5266B 68V", "input_protection.d_vcc", {"1": ("K", "/input_protection/VCC"), "2": ("A", "GND")}, mpn="SZMMSZ5266BT1G"),
+    h.part("D33", "BAV21W", "input_protection.d_slew", {"1": ("K", "/input_protection/GATE_SLEW"), "2": ("A", "/input_protection/HGATE")}, mpn="BAV21W-TP"),
+    h.part("D34", "BZT52C12", "input_protection.d_dgate", {"1": ("K", "/input_protection/DGATE"), "2": ("A", "/input_protection/SOURCE")}, mpn="BZT52C12Q-13-F"),
+    h.part("Q33", "ISC044N15NM6", "input_protection.q_rev", {"4": ("G", "/input_protection/REV_GATE"), "5": ("D", "VIN_MID"), "6": ("D", "VIN_MID"), "7": ("D", "VIN_MID"), "8": ("D", "VIN_MID"), "1": ("S", "VIN"), "2": ("S", "VIN"), "3": ("S", "VIN")}, mpn="ISC044N15NM6ATMA1"),
+    h.part("Q34", "MMBT3904", "input_protection.q_rev_off", {"1": ("1", "/input_protection/REV_BASE"), "2": ("2", "VIN"), "3": ("3", "/input_protection/REV_GATE")}, mpn="MMBT3904LT1G"),
+    h.part("Q35", "ISC044N15NM6", "input_protection.q_pass", {"4": ("G", "/input_protection/PASS_GATE"), "5": ("D", "VIN_MID"), "6": ("D", "VIN_MID"), "7": ("D", "VIN_MID"), "8": ("D", "VIN_MID"), "1": ("S", "/input_protection/SOURCE"), "2": ("S", "/input_protection/SOURCE"), "3": ("S", "/input_protection/SOURCE")}, mpn="ISC044N15NM6ATMA1"),
+    h.part("Q36", "ISC044N15NM6", "input_protection.q_diode", {"4": ("G", "/input_protection/DGATE"), "5": ("D", "/input_protection/SENSE"), "6": ("D", "/input_protection/SENSE"), "7": ("D", "/input_protection/SENSE"), "8": ("D", "/input_protection/SENSE"), "1": ("S", "/input_protection/SOURCE"), "2": ("S", "/input_protection/SOURCE"), "3": ("S", "/input_protection/SOURCE")}, mpn="ISC044N15NM6ATMA1"),
+    h.part("R1", "140kΩ ±0.1% 250mW", "input_protection.r_ov_top", {"1": "VIN_MID", "2": "/input_protection/OV"}),
+    h.part("R2", "2.8kΩ ±0.1% 100mW", "input_protection.r_ov_bottom", {"1": "/input_protection/OV", "2": "GND"}),
+    h.part("R3", "10Ω ±1% 100mW", "input_protection.r_gate", {"1": "/input_protection/HGATE", "2": "/input_protection/PASS_GATE"}),
+    h.part("R199", "1MΩ ±1% 250mW", "input_protection.r_rev_g", {"1": "/input_protection/REV_GATE_R", "2": "/input_protection/REV_GATE"}),
+    h.part("R200", "100kΩ ±1% 100mW", "input_protection.r_rev_be", {"1": "/input_protection/REV_BASE", "2": "VIN"}),
+    h.part("R201", "47kΩ ±1% 250mW", "input_protection.r_rev_bb", {"1": "/input_protection/REV_BASE_R", "2": "GND"}),
+    h.part("R202", "1mΩ 1% 3W", "input_protection.r_sense", {"1": "/input_protection/SENSE", "2": "VIN_PROT"}, mpn="WSLP25121L000FEA"),
+    h.part("R203", "2.2kΩ ±1% 250mW", "input_protection.r_vcc", {"1": "VIN_MID", "2": "/input_protection/VCC"}),
+    h.part("R204", "1kΩ ±1% 100mW", "input_protection.r_slew", {"1": "/input_protection/HGATE", "2": "/input_protection/GATE_SLEW"}),
+    h.part("R205", "137kΩ ±0.1% 100mW", "input_protection.r_fb_top", {"1": "VIN_PROT", "2": "/input_protection/FB"}),
+    h.part("R206", "2.8kΩ ±0.1% 100mW", "input_protection.r_fb_bottom", {"1": "/input_protection/FB", "2": "GND"}),
+    h.part("U1", "LTC4364-2", "input_protection.ctrl", {"1": ("OUT", "VIN_PROT"), "2": ("SENSE", "/input_protection/SENSE"), "3": ("NC", "unconnected-(U1-NC-Pad3)"), "4": ("DGATE", "/input_protection/DGATE"), "5": ("SOURCE", "/input_protection/SOURCE"), "6": ("HGATE", "/input_protection/HGATE"), "7": ("NC", "unconnected-(U1-NC-Pad7)"), "8": ("VCC", "/input_protection/VCC"), "9": ("~{SHDN}", "/input_protection/EN"), "10": ("UV", "/input_protection/EN"), "11": ("OV", "/input_protection/OV"), "12": ("GND", "GND"), "13": ("~{FLT}", "unconnected-(U1-~{FLT}-Pad13)"), "14": ("ENOUT", "unconnected-(U1-ENOUT-Pad14)"), "15": ("TMR", "/input_protection/TMR"), "16": ("FB", "/input_protection/FB")}, mpn="LTC4364IMS-2#TRPBF"),
+]
 # fmt: on
+
+
+def surge_stopper(variant: str = "2") -> list[dict]:
+    """The surge stopper block with the LTC4364-2 (retries) or the LTC4364-1 (latches off)."""
+    out = [dict(p) for p in SURGE_STOPPER]
+    for p in out:
+        if p["ref"] == "U1":
+            p["value"] = f"LTC4364-{variant}"
+            p["mpn"] = f"LTC4364IMS-{variant}#TRPBF"
+    return out

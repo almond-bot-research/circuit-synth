@@ -373,6 +373,54 @@ CAPS: dict[str, CapData] = {
         nominal=22e-6,
         rated=10,
     ),
+    # Read 2026-12-04 from the JSON behind SimSurfing's "C-DC bias > Cap Change" chart ("Precise"
+    # model, 201 points 0 to 10 V; data update 11/27/2026).  SimSurfing's own 0 V figure is 22.68 uF,
+    # so its absolute values (9.19 uF at 3.3 V, 5.72 uF at 5 V) sit 3 % above nominal times this curve.
+    "GRM187R61A226ME15D": CapData(
+        _curve(
+            _MURATA.replace("AC 0.5 Vrms", "AC 0.5 Vrms, 120 Hz"),
+            "maker",
+            (0, 0),
+            (1, -12.14),
+            (1.2, -16.79),
+            (1.8, -31.39),
+            (2.5, -46.53),
+            (3.3, -59.48),
+            (4, -67.36),
+            (5, -74.77),
+            (6, -79.53),
+            (8, -85.82),
+            (10, -89.13),
+        ),
+        tol=0.20,
+        nominal=22e-6,
+        rated=10,
+        note="no ESR read; the ceramic default is used",
+    ),
+    # YAGEO publishes whole-volt points only (the product page's chart plots these 11).  The
+    # +/-20 % CC0603MRX5R6BB106 returns the same 11 figures to the last digit.
+    "CC0603KRX5R6BB106": CapData(
+        _curve(
+            "YAGEO Group product page data of the part (vbias_values from search.kemet.com/sim/plot/<part>;"
+            " typical, simulated from measured samples, 25 degC, 1 Vrms reference)",
+            "maker",
+            (0, 0),
+            (1, -4.74),
+            (2, -21.95),
+            (3, -40.00),
+            (4, -53.24),
+            (5, -62.61),
+            (6, -69.44),
+            (7, -74.56),
+            (8, -79.28),
+            (9, -81.93),
+            (10, -84.05),
+        ),
+        tol=0.10,
+        nominal=10e-6,
+        rated=10,
+        note="no ESR read; the ceramic default is used",
+    ),
     "GMC21X7S226M10NT": CapData(
         None,
         tol=0.20,

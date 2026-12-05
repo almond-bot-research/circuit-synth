@@ -292,3 +292,41 @@ def test_leakage_across_a_large_base_resistor_fails(tmp_path):
     # 15 nA x 47 MOhm = 0.7 V of forward bias at 25 degC: the transistor does not stay off.
     off = find(run(tmp_path, board(r_base="47MΩ ±1%")), "off while its base is not pulled")
     assert off.status == FAIL and "705 mV across R1 47 MΩ" in off.value
+
+
+def test_a_150_v_pnp_is_judged_on_its_own_data_sheet(tmp_path):
+    # onsemi MMBT5401LT1/D: VCEO 150 V; VCE(sat) 0.5 V max at IC = 50 mA, IB = 5 mA; VBE(sat) 1.0 V max;
+    # ICBO 50 nA max at 25 degC and 50 uA at 100 degC (the BC856B's hot figure is at 150 degC).
+    q = h.part(
+        "Q1",
+        "MMBT5401",
+        "q_il",
+        {"1": ("B", "IL_B"), "2": ("E", "VIN"), "3": ("C", "IL_C")},
+        mpn="MMBT5401LT1G",
+    )
+    an = analysis(tmp_path / "a", board(transistor=q), vmax=60.0)
+    (one,) = find_model(an.board.parts["Q1"]).high_side(an.board.parts["Q1"], an)
+    assert (one.drop, one.i_max, one.leak, one.leak_at) == (0.5, 0.050, 50e-6, "(ICBO at 100 °C)")
+    assert an.level("IL_C").vmin == pytest.approx(17.5)
+    rows = run(tmp_path, board(transistor=q), vmax=60.0)
+    vce = find(rows, "Q1 MMBT5401 (q_il): collector-emitter voltage")
+    assert vce.status == PASS and vce.value.startswith("up to 60.0 V") and vce.limit == "<= 150 V"
+    sat = find(rows, "Q1 MMBT5401 (q_il): saturation when on")
+    # IC = 60 V / 249.9 kOhm = 240 uA; IB = (18 V - 1.0 V) / 100 kOhm = 170 uA; at 18 V the ratio is 70.0 / 170 = 0.41.
+    assert sat.status == PASS
+    assert sat.value == (
+        "collector current 240 µA (R2 200 kΩ); base current 170 µA (R1 100 kΩ with VSW at 0 V): IC/IB = 0.41"
+    )
+    assert sat.limit == "IC <= 50 mA and IC/IB <= 10, where VCE(sat) <= 0.5 V is stated"
+    off = find(rows, "Q1 MMBT5401 (q_il): off while its base is not pulled")
+    assert off.status == PASS
+    assert off.value == (
+        "cut-off current up to 50 nA at 25 °C: 5 mV across R1 100 kΩ at the base; with the 50 µA of 100 °C: 5 V"
+    )
+    assert off.limit.startswith("base-emitter voltage <= 0.35 V at 25 °C")
+    assert "The 100 °C figure is given for a transistor that runs hot" in off.note
+    # 50 uA into 200 kOhm + 49.9 kOhm would be 2.5 V on the gate behind it: this divider is too large for the
+    # hot cut-off current of this transistor.
+    gate = find(rows, "Q2 BSS138P (q_en): gate level when off")
+    assert gate.status == FAIL
+    assert gate.value.startswith("up to 2.50 V (cut-off current of Q1 MMBT5401, 50 µA (ICBO at 100 °C)")

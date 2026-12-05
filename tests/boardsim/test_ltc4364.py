@@ -35,7 +35,8 @@ max = 60.0
 source = "test"
 """
 CTRL = "input_protection.ctrl"
-C_TMR = 3.3e-9  # C332 of the block
+C_TMR = 3.3e-9  # on TMR of the bench, as the block had it before stage C14b
+C_TMR_BLOCK = 330e-12  # C332 of the block
 LO, HI = Corner("lo", params="lo"), Corner("hi", params="hi")
 
 
@@ -214,16 +215,23 @@ def test_facts_of_the_block_are_the_formulas_on_its_parts(tmp_path):
     assert (f["i_limit_low"].lo, f["i_limit_low"].hi) == pytest.approx(
         (17.82, 32.32), abs=0.01
     )
-    # timer: 3.3 nF
-    assert f["c_tmr"].nom == pytest.approx(C_TMR)
+    # timer: 330 pF (3.3 nF before stage C14b: 0.125 s and 66 us)
+    assert f["c_tmr"].nom == pytest.approx(C_TMR_BLOCK)
     assert f["t_cool"].nom == pytest.approx(
-        63 * C_TMR * 1.2 / 2e-6, rel=1e-6
-    )  # 0.125 s
-    assert f["t_warning"].nom == pytest.approx(C_TMR * 0.1 / 5e-6, rel=1e-6)  # 66 us
-    # soft start: 20 uA into the 470 nF behind R204, not into the gate itself
-    assert f["c_gate"].nom == pytest.approx(470e-9) and f["r_gate_c"] == pytest.approx(
-        1e3
-    )
+        63 * C_TMR_BLOCK * 1.2 / 2e-6, rel=1e-6
+    )  # 12.5 ms
+    assert f["t_warning"].nom == pytest.approx(
+        C_TMR_BLOCK * 0.1 / 5e-6, rel=1e-6
+    )  # 6.6 us
+    # UV on the output through 137k / 100k (it was tied to SHDN): off under 1.25 V x 2.37, on above 1.30 V x 2.37
+    assert f["uv_divider"].top_net == "VIN_PROT"
+    assert f["uv_off"].nom == pytest.approx(1.25 * 2.37, rel=1e-6)  # 2.96 V
+    assert f["uv_on"].nom == pytest.approx(1.30 * 2.37, rel=1e-6)  # 3.08 V
+    assert (f["uv_off"].lo, f["uv_off"].hi) == pytest.approx((2.87, 3.05), abs=0.01)
+    assert (f["uv_on"].lo, f["uv_on"].hi) == pytest.approx((2.93, 3.24), abs=0.01)
+    # soft start: 20 uA into the 470 nF behind D33, not into the gate itself (behind R204, 1 kOhm, before C14b)
+    assert f["c_gate"].nom == pytest.approx(470e-9) and f["r_gate_c"] == 0.0
+    assert f["d_gate_c"].ref == "D33"
     assert f["slew"].nom == pytest.approx(20e-6 / 470e-9, rel=1e-6)  # 42.6 V/s
     assert (f["slew"].lo, f["slew"].hi) == pytest.approx(
         (10e-6 / 517e-9, 30e-6 / 423e-9)
@@ -254,10 +262,17 @@ def test_rails_follow_the_input_through_the_block(tmp_path):
             and r.vnom == pytest.approx(24.0, abs=0.05)
             and r.vmax == 60.0
         )
-    # VCC: behind 2.2 kOhm carrying ICC (370 uA typical, 750 uA at most)
+    # VCC: behind D38 and 2.2 kOhm carrying ICC (370 uA typical, 750 uA at most).  The diode's net is a rail of the
+    # diode's model, with the BAV21W's drop at 100 mA (0.95 V typical, 1.0 V at the most): it has no figure at 0.4 mA,
+    # where the simulation has 0.57 V.  (Before C14b the resistor was on VIN_MID.)
+    feed = an.rails["/input_protection/VCC_A"]
+    assert feed.vnom == pytest.approx(23.99 - 0.95, abs=0.01)
+    assert feed.vmin == pytest.approx(17.95 - 1.0, abs=0.01)
     vcc = an.rails["/input_protection/VCC"]
-    assert vcc.vnom == pytest.approx(23.99 - 370e-6 * 2200, abs=0.01)
-    assert vcc.vmin == pytest.approx(17.95 - 750e-6 * 2222, abs=0.01)
+    assert vcc.vnom == pytest.approx(23.99 - 0.95 - 370e-6 * 2200, abs=0.01)
+    assert vcc.vmin == pytest.approx(17.95 - 1.0 - 750e-6 * 2222, abs=0.01)
+    assert vcc.vmax == pytest.approx(59.9) and "R203" in vcc.origin
+    assert vcc.source_net == "/input_protection/VCC_A"
     # the gates carry the gate drive voltage against SOURCE, limited by the 12 V zeners (12.7 V at their maximum)
     for gate in ("/input_protection/HGATE", "/input_protection/DGATE"):
         volts, why = an.across[frozenset((gate, "/input_protection/SOURCE"))]
@@ -290,12 +305,21 @@ def test_checks_hold_the_configuration_against_the_input_range(tmp_path):
     assert got["gate rating of Q36 ISC044N15NM6"].status == "PASS"
     assert got["supply pin behind R203"].status == "PASS"
     assert (
-        "16.28 V" in got["supply pin behind R203"].value
-    )  # 17.95 V less 750 uA x 2.2 kOhm
-    # an output short at the highest input: 3.3 nF x 1.35 V / (10 uA + 250 uA x 59.5 / 74.5)
-    assert "off after 21.2 µs" in got["fault timer"].value
-    assert "cool-down 125 ms" in got["fault timer"].value
-    assert "42.6 V/s" in got["output slew rate during soft start"].value
+        "15.28 V" in got["supply pin behind R203"].value
+    )  # 17.95 V less 1.0 V in D38 and 750 uA x 2.2 kOhm (16.28 V before C14b, without the diode)
+    # an output short at the highest input: 330 pF x 1.35 V / (10 uA + 250 uA x 59.4 / 74.5); 21.2 us with 3.3 nF
+    assert "off after 2.13 µs" in got["fault timer"].value
+    assert "cool-down 12.5 ms" in got["fault timer"].value  # 125 ms with 3.3 nF
+    # UV is on the output since C14b: a short holds UV low, and the retries' duty cycle is not what the block does
+    assert "no retry into a short: UV is on the output" in got["fault timer"].value
+    assert (
+        "3.08 V" in got["fault timer"].value and "duty" not in got["fault timer"].value
+    )
+    slew = got["output slew rate during soft start"]
+    assert "42.6 V/s" in slew.value and "behind D33" in slew.note
+    # the 470 nF are charged through D33: HGATE falls without them
+    hold = got["gate capacitor against the fault turn-off"]
+    assert hold.status == "PASS" and "D33" in hold.value
     # an input range that reaches the clamp and the OV release voltage
     board, an = setup(tmp_path / "high", toml=TOML.replace("max = 60.0", "max = 62.0"))
     got = rows(an, board.parts["U1"])
@@ -308,14 +332,46 @@ def test_checks_hold_the_configuration_against_the_input_range(tmp_path):
     )
 
 
+def test_fault_timer_row_has_the_retry_duty_cycle_with_uv_on_the_input(tmp_path):
+    # The same divider from VIN_MID: UV does not see the output, and the part retries into a short after every
+    # cool-down, 2.13 us in 12.47 ms.  The LTC4364-1 does not retry.
+    parts = boards.surge_stopper()
+    for p in parts:
+        if p["ref"] == "R212":
+            p["pins"] = {"1": ("", "VIN_MID"), "2": ("", "/input_protection/UV")}
+    board, an = setup(tmp_path, parts=parts)
+    assert an.facts(board.parts["U1"])["uv_divider"].top_net == "VIN_MID"
+    assert (
+        "retry duty cycle into a short 0.017 %"
+        in rows(an, board.parts["U1"])["fault timer"].value
+    )
+
+
+def test_fault_timer_row_of_the_variant_that_latches_off(tmp_path):
+    board, an = setup(tmp_path, parts=boards.surge_stopper("1"))
+    value = rows(an, board.parts["U1"])["fault timer"].value
+    assert "latches off" in value and "retry" not in value
+
+
+def gate_network_before_c14b():
+    """The block with the 470 nF behind 1 kOhm on HGATE (R204 across D33) and without the follower."""
+    parts = [
+        p for p in boards.surge_stopper() if p["ref"] not in ("Q37", "R211", "R216")
+    ]
+    nets = {"1": "/input_protection/HGATE", "2": "/input_protection/GATE_SLEW"}
+    return parts + [h.part("R204", "1kΩ ±1% 100mW", "input_protection.r_slew", nets)]
+
+
 def test_check_names_the_gate_capacitor_that_outlasts_the_fault_timer(tmp_path):
     # 470 nF behind 1 kOhm at 72 V: the current amplifier has to sink (72 V - 5 V) / 1 kOhm, and the pass FET is
-    # released when that is under the 1 mA turn-off current: 0.47 ms x ln(66 mA / 1 mA) = 2 ms after a 21 us timer.
-    board, an = setup(tmp_path)
+    # released when that is under the 1 mA turn-off current: 0.47 ms x ln(66 mA / 1 mA) = 2 ms after a 2 us timer.
+    # This is the gate network the block had before stage C14b (and a 21 us timer, with 3.3 nF).
+    board, an = setup(tmp_path, parts=gate_network_before_c14b())
     part = board.parts["U1"]
-    row = rows(an, part)["gate capacitor against the fault turn-off"]
-    assert row.status == "WARN" and "1.98 ms" in row.value and "21.2 µs" in row.limit
     f = an.facts(part)
+    assert f["r_gate_c"] == pytest.approx(1e3) and "d_gate_c" not in f
+    row = rows(an, part)["gate capacitor against the fault turn-off"]
+    assert row.status == "WARN" and "1.98 ms" in row.value and "2.13 µs" in row.limit
     assert find(part).gate_release(f, 72.7, 5.3) == pytest.approx(
         1e3 * 470e-9 * np.log((72.7 - 5.3) / 1.0), rel=1e-6
     )
@@ -359,9 +415,10 @@ class Bench:
     ``hg`` and ``dg`` are gate-to-SOURCE voltages held by the sources
     ``vhg`` and ``vdg``, whose currents are what the pins deliver (positive:
     out of the pin); None leaves the gate on 10 nF to SOURCE.  ``en`` drives
-    the SHDN pin (and UV, which the block ties to it); None leaves the net
-    open.  ``uv`` puts UV on a source of its own.  ``tmr`` holds TMR at a
-    voltage; None leaves it on the block's 3.3 nF.  Every value may be a
+    the SHDN pin; None leaves it open, as the block has it.  ``uv`` is the
+    source on UV, which the block has on a divider from the output: 1.5 V
+    (above the threshold) unless given.  ``tmr`` holds TMR at a voltage;
+    None leaves it on 3.3 nF (the block has 330 pF).  Every value may be a
     SPICE source specification, such as ``PWL(...)``.  ``gain`` is the deck
     setting ``<address>.gain``.
     """
@@ -390,10 +447,7 @@ class Bench:
         deck = self.deck = Deck(self.board, corner or Corner())
         if gain is not None:
             deck.settings[f"{CTRL}.gain"] = gain
-        if uv is not None:
-            deck.rewire(self.part, "UV", "tb_uv")
-        parts = [CTRL] + (["input_protection.c_tmr"] if tmr is None else [])
-        deck.include(*parts, passives_on_nets=False)
+        deck.include(CTRL, passives_on_nets=False)
         n = self.n = lambda pin: deck.n(self.part, pin)  # noqa: E731
         out = vcc if out is None else out
         src = vcc if src is None else src
@@ -405,7 +459,7 @@ class Bench:
             "fb": (n("FB"), "0", fb),
             "ov": (n("OV"), "0", ov),
             "en": (n("SHDN"), "0", en),
-            "uv": ("tb_uv", "0", uv),
+            "uv": (n("UV"), "0", 1.5 if uv is None else uv),
             "hg": (n("HGATE"), n("SOURCE"), hg),
             "dg": (n("DGATE"), n("SOURCE"), dg),
             "tmr": (n("TMR"), "0", tmr),
@@ -424,6 +478,8 @@ class Bench:
             f"Rflt {n('FLT')} tb_pull {pull}",
             f"Reno {n('ENOUT')} tb_pull {pull}",
         )
+        if tmr is None:
+            deck.add(f"Ctmr {n('TMR')} 0 {C_TMR:g}")
         for name, pin in (("hg", "HGATE"), ("dg", "DGATE")):
             if name not in self.sources:
                 deck.add(f"C{name} {n(pin)} {n('SOURCE')} 10n")

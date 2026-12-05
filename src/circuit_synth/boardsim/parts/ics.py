@@ -33,6 +33,7 @@ from .pindata import (
     sn74axc4t774,
     sn74lvc157a,
     tcan334g,
+    tcan1042hgv,
     tpd4e001,
     tpd4e02b04,
     tps7a20,
@@ -1670,6 +1671,41 @@ class MCP2518FD(PartModel):
         return []
 
 
+def _can_termination(part: Part, an: Any) -> list[Result]:
+    """The termination a board puts between the CANH and CANL pins of a transceiver."""
+    high, low = u.pin_net(part, "CANH"), u.pin_net(part, "CANL")
+    if not high or not low:
+        return []
+    term = [(r, v) for r, v, o in u.resistors(an.board, high) if o == low]
+    split = [(r, v, o) for r, v, o in u.resistors(an.board, high) if o != low]
+    who = _who(part)
+    if term:
+        r = 1 / sum(1 / v.nominal for _r, v in term)
+        ok = 100 <= r <= 130
+        return [
+            Result(
+                "",
+                f"{who}: bus termination on the board",
+                PASS if ok else WARN,
+                f"{', '.join(x.ref for x, _v in term)}: {fmt(r, 'Ohm')} between CANH and CANL, fitted",
+                "120 Ohm at each end of the bus, 60 Ohm in total",
+                "ISO 11898-2 (100 to 130 Ohm per termination)",
+                "Correct only when this board sits at an end of the bus: a node in the middle of a terminated bus brings the load to 40 Ohm.",
+                "" if ok else MARGIN,
+            )
+        ]
+    return [
+        Result(
+            "",
+            f"{who}: bus termination on the board",
+            INFO,
+            "none" if not split else "split termination",
+            "",
+            "ISO 11898-2",
+        )
+    ]
+
+
 @register
 class TCAN334G(PartModel):
     name = "TCAN334G"
@@ -1679,37 +1715,60 @@ class TCAN334G(PartModel):
     pins = tcan334g.PINS
 
     def checks(self, part: Part, an: Any) -> list[Result]:
-        high, low = u.pin_net(part, "CANH"), u.pin_net(part, "CANL")
-        if not high or not low:
-            return []
-        term = [(r, v) for r, v, o in u.resistors(an.board, high) if o == low]
-        split = [(r, v, o) for r, v, o in u.resistors(an.board, high) if o != low]
-        who = _who(part)
-        if term:
-            r = 1 / sum(1 / v.nominal for _r, v in term)
-            ok = 100 <= r <= 130
-            return [
-                Result(
-                    "",
-                    f"{who}: bus termination on the board",
-                    PASS if ok else WARN,
-                    f"{', '.join(x.ref for x, _v in term)}: {fmt(r, 'Ohm')} between CANH and CANL, fitted",
-                    "120 Ohm at each end of the bus, 60 Ohm in total",
-                    "ISO 11898-2 (100 to 130 Ohm per termination)",
-                    "Correct only when this board sits at an end of the bus: a node in the middle of a terminated bus brings the load to 40 Ohm.",
-                    "" if ok else MARGIN,
-                )
-            ]
-        return [
-            Result(
-                "",
-                f"{who}: bus termination on the board",
-                INFO,
-                "none" if not split else "split termination",
-                "",
-                "ISO 11898-2",
-            )
-        ]
+        return _can_termination(part, an)
+
+
+@register
+class TCAN1042HGV(PartModel):
+    """Pin data and the termination check, as the TCAN334G: no SPICE side.
+
+    What the netlist checks take from it: RXD as a push-pull output on VIO
+    (a net it drives is driven), the logic thresholds as ratios of VIO, the
+    pull-ups of TXD and STB to VIO, the two supply ranges and their bypass
+    capacitors, +/-70 V on the bus pins.
+    """
+
+    name = "TCAN1042HGV"
+    # The two devices with +/-70 V bus pins ("H") and a VIO pin ("V"); "G" is the 5 Mbps rating.
+    mpn = ("TCAN1042HGV*", "TCAN1042HV*")
+    doc = tcan1042hgv.DOC
+    summary = (
+        "5 V CAN FD transceiver, +/-70 V bus pins, 3 V to 5.5 V logic on VIO, standby"
+    )
+    pins = tcan1042hgv.PINS
+    ratings = tcan1042hgv.RATINGS
+    fidelity = Fidelity(
+        "pin data",
+        captures=(
+            "RXD: push-pull output on VIO, VOH 0.8 x VIO at -2 mA, VOL 0.2 x VIO at +2 mA (section 7.7)",
+            "TXD, STB: inputs on VIO, VIH 0.7 x VIO, VIL 0.3 x VIO (section 7.7); not above VIO + 0.3 V (section 7.1)",
+            "TXD and STB pull-ups to VIO (sections 9.3.5, 9.3.7.2) as the largest input current of section 7.7: "
+            "100 uA and 20 uA at 5.5 V, 55 kOhm and 275 kOhm",
+            "VCC 4.5 V to 5.5 V, VIO 3 V to 5.5 V (section 7.4), 7 V absolute maximum (section 7.1); 100 nF at "
+            "each supply pin (section 11)",
+            "CANH, CANL: -70 V to 70 V absolute maximum (section 7.1), 30 pF to ground (section 7.7)",
+            "logic pins may be driven while the part is unpowered (sections 7.7, 9.3.4)",
+            "termination between CANH and CANL on the board (ISO 11898-2)",
+        ),
+        omits=(
+            "supply currents in the power budget: 40 mA typical / 70 mA maximum dominant and 1.5 / 2.5 mA "
+            "recessive on VCC, 90 / 300 uA on VIO (section 7.7) are in the ratings and notes only",
+            "the mode: an open STB pin is standby (pulled up); nothing checks that STB is held low for normal mode",
+            "undervoltage states of RXD and the bus (Table 9-2), the TXD dominant time-out, wake-up",
+            "the bus itself: driver levels, receiver thresholds, loop delay, common mode range (in the notes)",
+            "no SPICE model",
+        ),
+        figures=(
+            "Table 6-1 (pins)",
+            "sections 7.1, 7.2, 7.4 (limits)",
+            "sections 7.7, 7.8 (electrical, switching)",
+            "sections 9.3.3 to 9.3.7, Table 9-3 (states, pulls, modes)",
+            "sections 10.2.2.1, 11, 12.1 (termination, bypass, layout)",
+        ),
+    )
+
+    def checks(self, part: Part, an: Any) -> list[Result]:
+        return _can_termination(part, an)
 
 
 # ---------------------------------------------------------------------------- protection arrays
@@ -1808,6 +1867,7 @@ __all__ = [
     "SN74AXC4T774",
     "SN74LVC157A",
     "TCAN334G",
+    "TCAN1042HGV",
     "TPD4E001",
     "TPD4E02B04",
     "TSD05",

@@ -307,6 +307,25 @@ def _zener_to(board: Board, an: Any, net: str, anode: str) -> tuple[Part, Any] |
     return None
 
 
+def _rectifiers(
+    board: Board, an: Any, net: str, pin_name: str
+) -> list[tuple[Part, str]]:
+    """Diodes with this pin ("A" or "K") on a net, zeners and TVS left out: (part, net on the other pin)."""
+    out = []
+    for part, other in board.two_terminal(net, ("D",)):
+        model = an.model(part)
+        ratings = getattr(model, "ratings", {})
+        if model is None or "vz" in ratings or "vrwm" in ratings:
+            continue
+        if getattr(model, "bidirectional", False):
+            continue
+        if any(
+            pin.net == net and pin.clean_name == pin_name for pin in part.pins.values()
+        ):
+            out.append((part, other))
+    return out
+
+
 class _LTC4364(PartModel):
     """What the two variants share."""
 
@@ -381,6 +400,10 @@ class _LTC4364(PartModel):
             ]
             if len(feeds) == 1:
                 out["vcc_r"] = feeds[0]
+                # A diode in front of the resistor (the supply pin kept up while the input dips or reverses).
+                diodes = _rectifiers(board, an, feeds[0][2], "K")
+                if len(diodes) == 1 and diodes[0][1] == out["input"]:
+                    out["vcc_d"] = diodes[0][0]
             zener = _zener_to(board, an, vcc, "GND")
             if zener:
                 out["vcc_zener"] = zener
@@ -405,7 +428,9 @@ class _LTC4364(PartModel):
 
         The output's top end is the lower of the input's maximum and the
         clamp voltage; 0.1 V is allowed for the two channel resistances,
-        the ideal diode's 30 mV and the shunt at the low end.
+        the ideal diode's 30 mV and the shunt at the low end.  With a
+        diode in front of the supply pin's resistor the pin follows the
+        rail the diode's model makes of its cathode net.
         """
         board: Board = an.board
         path = self._path(part, an)
@@ -439,10 +464,18 @@ class _LTC4364(PartModel):
         else:
             vmin, vnom, vmax = src.vmin, src.vnom, src.vmax
         vcc = u.pin_net(part, "VCC")
-        if vcc and vcc != net_in and path.get("vcc_r") and path["vcc_r"][2] == net_in:
-            res, val, _far = path["vcc_r"]
+        feed = None
+        if vcc and vcc != net_in and path.get("vcc_r"):
+            far = path["vcc_r"][2]
+            if far == net_in:
+                feed = (vmin, vnom, vmax)
+            elif path.get("vcc_d") and an.rails.get(far) is not None:
+                behind = an.rails[far]
+                feed = (behind.vmin, behind.vnom, behind.vmax)
+        if vcc and feed is not None:
+            res, val, far = path["vcc_r"]
             icc = self.params["icc"]
-            top, clamp = vmax, ""
+            top, clamp = feed[2], ""
             if path.get("vcc_zener"):
                 z, zm = path["vcc_zener"]
                 top = min(top, zm.ratings["vz"][2])
@@ -450,11 +483,11 @@ class _LTC4364(PartModel):
             out.append(
                 RailOut(
                     vcc,
-                    vmin - icc.hi * val.hi,
-                    vnom - icc.typ * val.nominal,
+                    feed[0] - icc.hi * val.hi,
+                    feed[1] - icc.typ * val.nominal,
                     top,
-                    net_in,
-                    f"{net_in} through {res.ref} ({fmt(val.nominal, 'Ohm')}, ICC {fmt(icc.typ, 'A')} typ / {fmt(icc.hi, 'A')} max){clamp}",
+                    far,
+                    f"{far} through {res.ref} ({fmt(val.nominal, 'Ohm')}, ICC {fmt(icc.typ, 'A')} typ / {fmt(icc.hi, 'A')} max){clamp}",
                 )
             )
         clamp_v = self._clamp(part, board)
@@ -557,6 +590,13 @@ class _LTC4364(PartModel):
                 c = u.cap_total(board, far)
                 if c.nom > gate_c.nom:
                     gate_c, gate_r = c, val.nominal
+            # A capacitor behind a diode from HGATE sets the slew rate as one on the pin does, and lets HGATE fall
+            # without it.
+            for diode, far in _rectifiers(board, an, hg, "A"):
+                c = u.cap_total(board, far)
+                if c.nom > gate_c.nom:
+                    gate_c, gate_r = c, 0.0
+                    out["d_gate_c"] = diode
             if gate_c.nom > 0:
                 out["c_gate"], out["r_gate_c"] = gate_c, gate_r
                 out["slew"] = u.Span(
@@ -588,10 +628,13 @@ class _LTC4364(PartModel):
         current, ``v_on``).  The current amplifier holds HGATE and sinks
         what the capacitor delivers, at most IHGATE(DN); the FET turns off
         when that current is under the 1 mA turn-off pull-down.  Typical
-        figures.
+        figures.  A capacitor behind a diode from HGATE delivers nothing:
+        0 s.
         """
         if "c_gate" not in f:
             return None
+        if f.get("d_gate_c") is not None:
+            return 0.0
         p = self.params
         c, r = float(f["c_gate"].nom), float(f["r_gate_c"])
         dv = max(volts - v_on, 0.0)
@@ -701,11 +744,16 @@ class _LTC4364(PartModel):
                     f"output short at {vcc.vmax:g} V on VCC: off after {t_short.text('s')}",
                 )
                 duty = t_short.nom / (t_short.nom + f["t_cool"].nom)
-                rows.append(
-                    f"retry duty cycle into a short {duty * 100:.3f} %"
-                    if self.retries
-                    else "latches off"
-                )
+                div = f.get("uv_divider")
+                if not self.retries:
+                    rows.append("latches off")
+                elif div is not None and div.top_net == u.pin_net(part, "OUT"):
+                    # UV on the output: a short holds the gate off, cool-down or not.
+                    rows.append(
+                        f"no retry into a short: UV is on the output, which has to be above {f['uv_on'].text('V')} first"
+                    )
+                else:
+                    rows.append(f"retry duty cycle into a short {duty * 100:.3f} %")
             rows.append(
                 f"over-voltage with 0.5 V or less across the pass FET: off after {f['t_ov_longest'].text('s')}"
             )
@@ -747,6 +795,7 @@ class _LTC4364(PartModel):
                     f"{APP}: Limiting Inrush Current and HGATE Pin Compensation",
                     f"IHGATE(UP) 10 / 20 / 30 uA into {f['c_gate'].text('F')}"
                     + (f" behind {fmt(f['r_gate_c'], 'Ohm')}" if f["r_gate_c"] else "")
+                    + (f" behind {f['d_gate_c'].ref}" if f.get("d_gate_c") else "")
                     + "; nominal capacitance, no DC-bias loss",
                 )
             )
@@ -762,7 +811,23 @@ class _LTC4364(PartModel):
                     5.0,
                 )
                 hold = self.gate_release(f, vcc.vmax + top, v_on)
-                if hold is not None:
+                behind = f.get("d_gate_c")
+                if behind is not None:
+                    out.append(
+                        Result(
+                            "",
+                            f"{who}: gate capacitor against the fault turn-off",
+                            PASS,
+                            f"{f['c_gate'].text('F')} behind {behind.ref}: it does not hold HGATE up",
+                            f"<= {fmt(t_short.nom, 's')} (the timer's cut-off time into an output short at {vcc.vmax:g} V)",
+                            f"{EC}: IHGATE(DN) 130 mA while an amplifier regulates, 1 mA (0.4 mA min) for the fault turn-off; {APP}: Limiting Inrush Current and HGATE Pin Compensation",
+                            f"HGATE charges the capacitor through {behind.ref}; when HGATE falls the diode blocks, and the pull-downs have the pass FET's own gate charge only. "
+                            "For the same reason an amplifier that regulates takes the gate down at once: with a load on, the pass FET may be off while the part clamps. "
+                            "The capacitor keeps its charge until something else empties it, and until then the next start is not slowed down; that path is not looked for here. "
+                            "The simulation shows the waveform.",
+                        )
+                    )
+                elif hold is not None:
                     ok = hold <= t_short.nom
                     i_off = p["i_hgate_off"]
                     out.append(
@@ -823,6 +888,11 @@ class _LTC4364(PartModel):
                     ">= 4 V",
                     f"{EC}: VCC 4 V to 80 V, ICC 750 uA max; {APP}: Supply Transient Protection",
                     (
+                        f"{f['vcc_d'].ref} in front of {res.ref}: its forward drop is in the rail {_far}. "
+                        if f.get("vcc_d")
+                        else ""
+                    )
+                    + (
                         f"{f['vcc_zener'][0].ref} clamps the pin: the timer currents follow VCC - OUT, so with the input above the zener voltage they are those of the clamped VCC, not of the input."
                         if f.get("vcc_zener")
                         else "No zener on VCC: the pin sees the input voltage, 80 V operating and 100 V absolute maximum."

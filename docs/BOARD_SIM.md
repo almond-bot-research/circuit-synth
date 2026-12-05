@@ -174,7 +174,7 @@ its emitter on a rail is the mirror image: `PartModel.high_side` returns a
 while on with the current up to which the data sheet states it, the cut-off
 current). `Bjt.high_side` answers for a PNP whose model carries the
 saturation test point (`vce_sat`, `vce_sat_ic`, `vce_sat_gain`) and whose
-base a resistor can pull below the emitter; `BC856B` is the first. A
+base a resistor can pull below the emitter: `BC856B` and `MMBT5401`. A
 transistor whose base resistors all end on the emitter's own rail (or a copy
 of it behind a fuse or a ferrite) never turns on and is no switch.
 

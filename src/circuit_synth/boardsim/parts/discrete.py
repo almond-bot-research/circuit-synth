@@ -757,21 +757,65 @@ class Bjt(PartModel):
     the second: ``vce_sat`` with its test point ``vce_sat_ic`` and
     ``vce_sat_gain`` (IC and IC/IB), ``vbe_max`` (the highest base-emitter
     voltage stated up to that current), ``vbe_on`` (off below it),
-    ``icbo_max`` and ``icbo_max_150c``, ``vceo``.
+    ``icbo_max`` and the same hot, as ``icbo_max_hot`` = (degC, A) or as
+    ``icbo_max_150c``, ``vceo``.
+
+    Model parameters: ``hfe`` (min, typ, max) is the gain at the data
+    sheet's test point and sets BF (:meth:`gain_parameter`).  ``icbo``
+    (min, typ, max), where a model has it, is the collector-base cut-off
+    current at 25 degC: a current from base to collector while that
+    junction blocks, which the base resistor has to carry away.  Without
+    it a transistor that is off conducts nothing.
     """
 
     kind = "npn"
     pinout: dict[str, str] = {"B": "1", "E": "2", "C": "3"}
     bjt: dict[str, float] = {}
+    param_notes: dict[str, str] = {}  # parameter -> where its three values come from
 
     def __init__(self) -> None:
+        params: dict[str, Param] = {}
         if "hfe" in self.ratings:
             lo, typ, hi = self.ratings["hfe"]
-            self.params = {
-                "hfe": Param.of(
-                    lo, typ, hi, "DC current gain, data sheet min / typ / max"
-                )
-            }
+            params["hfe"] = Param.of(
+                lo,
+                typ,
+                hi,
+                self.param_notes.get(
+                    "hfe", "DC current gain, data sheet min / typ / max"
+                ),
+            )
+        if "icbo" in self.ratings:
+            lo, typ, hi = self.ratings["icbo"]
+            params["icbo"] = Param.of(
+                lo,
+                typ,
+                hi,
+                self.param_notes.get(
+                    "icbo",
+                    "collector-base cut-off current at 25 degC, A: data sheet min / typ / max",
+                ),
+            )
+        if params:
+            self.params = params
+
+    def gain_parameter(self, hfe: float) -> float:
+        """BF of the model for a gain of ``hfe`` at the data sheet's test point.
+
+        The gain itself, for a parameter set with no recombination current
+        and no Early voltage to speak of; a set fitted to a gain curve
+        states its own relation.
+        """
+        return hfe
+
+    def _icbo_hot(self) -> tuple[float, float] | None:
+        """The hot collector-base cut-off current of the data sheet as (degC, A)."""
+        r = self.ratings
+        if "icbo_max_hot" in r:
+            return r["icbo_max_hot"]
+        if "icbo_max_150c" in r:
+            return (150.0, r["icbo_max_150c"])
+        return None
 
     def pin_spec(self, pin: Pin, part: Part | None = None) -> PinSpec | None:
         role = next(
@@ -845,7 +889,7 @@ class Bjt(PartModel):
             for p in part.pins.values()
             if self.pinout["C"] in (p.number, p.clean_name)
         )
-        hot = "icbo_max_150c" in r
+        hot = self._icbo_hot()
         return [
             HighSide(
                 net=c,
@@ -854,9 +898,9 @@ class Bjt(PartModel):
                 drop=r["vce_sat"],
                 i_max=r["vce_sat_ic"],
                 control=b,
-                leak=r.get("icbo_max_150c", r.get("icbo_max")),
+                leak=hot[1] if hot else r.get("icbo_max"),
                 leak_at=(
-                    "(ICBO at 150 °C)"
+                    f"(ICBO at {hot[0]:g} °C)"
                     if hot
                     else "(ICBO at 25 °C)" if "icbo_max" in r else ""
                 ),
@@ -959,7 +1003,7 @@ class Bjt(PartModel):
             r_par = 1.0 / sum(1.0 / ohms for _far, ohms, _ref in resistors)
             names = ", ".join(f"{ref} {fmt(ohms, 'Ω')}" for _far, ohms, ref in resistors)
             cold = r["icbo_max"] * r_par
-            hot = r.get("icbo_max_150c")
+            hot_at, hot = self._icbo_hot() or (None, None)
             ok = cold <= r["vbe_on"]
             out.append(
                 Result(
@@ -968,7 +1012,7 @@ class Bjt(PartModel):
                     PASS if ok else FAIL,
                     f"cut-off current up to {fmt(r['icbo_max'], 'A')} at 25 °C: {fmt(cold, 'V')} across {names} at the base"
                     + (
-                        f"; with the {fmt(hot, 'A')} of 150 °C: {fmt(hot * r_par, 'V')}"
+                        f"; with the {fmt(hot, 'A')} of {hot_at:g} °C: {fmt(hot * r_par, 'V')}"
                         if hot
                         else ""
                     ),
@@ -977,7 +1021,7 @@ class Bjt(PartModel):
                     "With the far end of the base resistor at the emitter's level, the collector-base leakage flows through it and biases the transistor on. "
                     "Judged at 25 °C, like every model here."
                     + (
-                        " The 150 °C figure is given for a transistor that runs hot: it then conducts at a lower base-emitter voltage than at 25 °C, "
+                        f" The {hot_at:g} °C figure is given for a transistor that runs hot: it then conducts at a lower base-emitter voltage than at 25 °C, "
                         "and the data sheet states no leakage between the two temperatures."
                         if hot
                         else ""
@@ -992,10 +1036,21 @@ class Bjt(PartModel):
         name = f"{self.name}_{part.ref}".lower().replace("-", "_")
         params = dict(self.bjt)
         if "hfe" in self.ratings:
-            params["bf"] = deck.p(part, "hfe")
+            params["bf"] = self.gain_parameter(deck.p(part, "hfe"))
         deck.model(name, _fmt_model(self.kind, params))
         c, b, e = (deck.node(_pin_net(part, self.pinout[k])) for k in ("C", "B", "E"))
         deck.add(f"Q{part.ref} {c} {b} {e} {name}")
+        if "icbo" in self.ratings:
+            # The cut-off current beyond what the junction of the parameter set leaks by itself (ISC, IS/BR):
+            # from base to collector in a PNP, the other way in an NPN, and only while the junction blocks.
+            own = params.get("isc", 0.0) + params.get("is", 0.0) / params.get("br", 1.0)
+            leak = deck.p(part, "icbo") - own
+            if leak > 0:
+                n, p = (b, c) if self.kind == "pnp" else (c, b)
+                vt = 0.025852 * (deck.temp + 273.15) / 300.15
+                deck.add(
+                    f"B{part.ref}_lk {n} {p} I = {leak:.6g}*(1 - exp(-max(v({n},{p}), 0)/{vt:.6g}))"
+                )
 
 
 class Passive(PartModel):

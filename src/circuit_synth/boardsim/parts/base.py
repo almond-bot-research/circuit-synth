@@ -101,9 +101,13 @@ class PinSpec:
 
 @dataclass(frozen=True)
 class Fidelity:
-    """What a SPICE model is good for.  Printed by ``cs sim models``."""
+    """What a model is good for.  Printed by ``cs sim models``.
 
-    kind: str  # "behavioural", "averaged", "switching", "vendor", "data sheet fit"
+    Written for SPICE models; a model without one may state the same about
+    its pin data (kind "pin data").
+    """
+
+    kind: str  # "behavioural", "averaged", "switching", "vendor", "data sheet fit", "pin data"
     captures: tuple[str, ...]
     omits: tuple[str, ...]
     figures: tuple[str, ...] = ()  # data sheet tables/figures the numbers come from

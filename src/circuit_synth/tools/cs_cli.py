@@ -731,7 +731,7 @@ def sim_models(pattern: str | None, verbose: bool) -> None:
         if model.doc:
             click.echo(f"    source: {model.doc}")
         fid = model.fidelity
-        if fid and model.has_spice():
+        if fid:
             for line in fid.captures:
                 click.echo(f"    captures: {line}")
             for line in fid.omits:

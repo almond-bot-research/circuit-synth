@@ -1,4 +1,8 @@
-"""NVIDIA Jetson Thor module (T5000 / T4000) as seen from its carrier connector."""
+"""NVIDIA Jetson Thor module (T5000 / T4000) as seen from its carrier connector.
+
+The Jetson AGX Orin module sits on the same Molex 203456-0003 connector: this model answers for the part when
+the symbol's pin names are the Thor's and not the AGX Orin's (``matches``; the names are in ``_jetson``).
+"""
 
 from __future__ import annotations
 
@@ -8,6 +12,7 @@ from typing import Any
 from ..netlist import Board, Part, Pin
 from ..results import INFO, Result
 from ..spice import blocks
+from ._jetson import THOR, module_of
 from .base import (
     ANALOG,
     GND,
@@ -285,6 +290,14 @@ class JetsonThor(PartModel):
         "SYS_VIN_SV",
         "PMIC_BBATT",
     )
+
+    def matches(self, part: Part) -> bool:
+        """The connector's part number, and pin names that are the Thor's and not the AGX Orin's.
+
+        The Jetson AGX Orin module sits on the same connector: the part number alone does not say which
+        module a carrier is for (``_jetson``).
+        """
+        return super().matches(part) and module_of(part) == THOR
 
     def pin_spec(self, pin: Pin, part: Part | None = None) -> PinSpec | None:
         name = pin.clean_name

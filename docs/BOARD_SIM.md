@@ -131,7 +131,9 @@ switch, a bus switch) says so in its model: `PartModel.switches` returns a
 off, supply pin, control net and its polarity, powered-off protection,
 leakage of the open channel). `boardsim.parts.switches.SignalSwitch` is the
 base class for parts made of independent 1:1 channels; `TMUX1511` is the
-first. The checks then follow a net through a channel that can be on:
+first. `TCA9546A`, a four-channel I2C switch, is one whose channels software
+closes: they have no control pin and are taken as on whenever the part has
+its supply. The checks then follow a net through a channel that can be on:
 
 - `an.level` and `an.pulls` include what is behind the channel, the
   resistors there with the on-resistance in series (`an.pulls(net,
@@ -318,6 +320,15 @@ the part number or value in the netlist:
   same place in their ranges, since they come from one reference (drawn
   apart, a falling threshold can end above its rising one, which no part
   does and which makes a model oscillate).
+
+A part number does not always say which part a symbol stands for. The Jetson
+Thor and the Jetson AGX Orin modules sit on the same carrier connector
+(Molex 203456-0003), so each module model claims the part (`matches`) only
+when the symbol's pin names are its own module's and not the other's; the
+names that tell them apart are in `boardsim.parts._jetson`. The choice does
+not depend on the order the models are registered in. A symbol whose names
+do not say (neither module's, or both) is claimed by neither model and is
+listed in the `domains` row "parts without a model".
 
 `cs sim models` lists them. All models that ship are written here from the
 public data sheets; none is a vendor file, so none carries a vendor licence.

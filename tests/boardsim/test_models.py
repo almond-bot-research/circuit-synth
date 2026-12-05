@@ -528,6 +528,8 @@ MODULE = [
             "L22": ("SYS_VIN_MV_10", "V5V"),
             "A10": ("SYS_VIN_HV_01", "V12"),
             "L56": ("VDDIN_PWR_BAD_N", "VDDIN_PWR_BAD_N"),
+            # a pin only the Thor module has: the AGX Orin sits on the same connector part number
+            "G39": ("FSI_GPIO08/CAN0_DIN", "CAN0_RX"),
         },
         mpn="2034560003",
     ),

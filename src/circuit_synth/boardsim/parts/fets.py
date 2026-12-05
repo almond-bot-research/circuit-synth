@@ -8,7 +8,11 @@ RDS(on) and compares.
 
 from __future__ import annotations
 
-from .base import register
+from dataclasses import replace
+from typing import Any
+
+from ..netlist import Board, Part
+from .base import RailOut, register
 from .discrete import DISCRETE_FIDELITY, Mosfet, fit_vdmos
 
 
@@ -508,3 +512,185 @@ class ISC044N15NM6(Mosfet):
         rg=0.86,
         vsd=(0.83, 50),
     )
+
+
+@register
+class BSC030P03NS3(Mosfet):
+    name = "BSC030P03NS3"
+    mpn = ("BSC030P03NS3*",)
+    doc = "Infineon BSC030P03NS3 G data sheet, Rev. 2.1, 2009-11-16"
+    summary = "-30 V, 3.0 mOhm P-channel power MOSFET (PG-TDSON-8)"
+    fidelity = replace(
+        DISCRETE_FIDELITY,
+        captures=DISCRETE_FIDELITY.captures
+        + (
+            "in the netlist checks, the drain as a supply when the source is on one (a high-side switch): "
+            "the source's range, with 0.1 V allowed at the low end",
+        ),
+        omits=DISCRETE_FIDELITY.omits
+        + (
+            "in the netlist checks, whether and when the gate turns the part on: the drain is a supply "
+            "whenever the source is one",
+        ),
+    )
+    kind = "pmos"
+    channel = "p"
+    # Magnitudes: the model is a P-channel VDMOS, voltages and currents are negative in the data sheet.
+    ratings = {
+        "vds_max": 30,  # V(BR)DSS min at -250 uA
+        "vgs_max": 25,
+        "vgs_th": (1.9, 2.5, 3.1),  # VDS = VGS, ID = -345 uA
+        "vgs_th_id": 345e-6,
+        "vgs_drive": 6.0,  # lowest VGS with a specified RDS(on): 4.6 mOhm max at -6 V, -50 A
+        "rds_on": 2.3e-3,  # typ at -10 V, -50 A; 3.0 mOhm max
+        "rds_on_max": 3.0e-3,
+        "ciss": 10500e-12,  # VDS = -15 V; 14000 pF max
+        "ciss_max": 14000e-12,
+        "coss": 4690e-12,
+        "crss": 350e-12,
+        "qg": 140e-9,  # 0 to -10 V; 186 nC max
+        "qgd": 19e-9,
+        "v_plateau": 4.1,  # at -50 A
+        "gfs": 93.0,  # typ at -30 A (47 S min)
+        "ptot_max": 125.0,  # TC = 25 degC
+        "tj_max": 150.0,
+        "rth_jc": 1.0,  # K/W max
+        "eas_max": 345e-3,
+        "id_pulse_max": 200.0,
+        # Diagram 3, safe operating area: TC = 25 degC, D = 0.  (|VDS| V, |ID| A) from the vector paths of the
+        # data sheet's PDF page 4 (axes from its grid lines); log-log interpolation between points.
+        "soa": {
+            "tc": 25.0,
+            "source": "Diagram 3 (safe operating area), TC = 25 degC, single pulse; points taken from the PDF's vector paths, +/-2 %",
+            "curves": {
+                1e-5: [(1.0, 200), (10, 200), (20, 200), (30, 200)],
+                1e-4: [
+                    (1.0, 200),
+                    (10, 200),
+                    (11.2, 182),
+                    (12.6, 161),
+                    (15.8, 109),
+                    (17.8, 90.2),
+                    (25.2, 49.7),
+                    (28.2, 41.1),
+                    (30, 36.9),
+                ],
+                1e-3: [
+                    (1.0, 200),
+                    (2.51, 200),
+                    (2.83, 195),
+                    (3.17, 174),
+                    (3.55, 150),
+                    (5.01, 83),
+                    (5.61, 68.6),
+                    (7.93, 38.1),
+                    (8.93, 31.3),
+                    (12.6, 17.4),
+                    (14.1, 14.4),
+                    (20, 7.97),
+                    (22.4, 6.55),
+                    (28.2, 4.42),
+                    (30, 3.97),
+                ],
+                1e-2: [
+                    (0.563, 120),
+                    (1.59, 120),
+                    (1.78, 104),
+                    (2.0, 85.1),
+                    (2.24, 70.4),
+                    (3.55, 31.9),
+                    (3.97, 26.4),
+                    (5.61, 14.6),
+                    (6.32, 12.1),
+                    (8.93, 6.68),
+                    (10, 5.52),
+                    (14.1, 3.06),
+                    (15.8, 2.53),
+                    (22.4, 1.4),
+                    (25.2, 1.16),
+                    (28.2, 0.949),
+                    (30, 0.853),
+                ],
+                "dc": [
+                    (0.502, 99.7),
+                    (1.12, 99.7),
+                    (1.26, 88.4),
+                    (1.42, 72.7),
+                    (1.59, 60.1),
+                    (2.24, 33.1),
+                    (2.51, 27.4),
+                    (3.55, 15.2),
+                    (3.97, 12.6),
+                    (5.61, 6.94),
+                    (6.32, 5.73),
+                    (8.93, 3.18),
+                    (10, 2.63),
+                    (14.1, 1.45),
+                    (15.8, 1.2),
+                    (25.2, 0.547),
+                    (28.2, 0.45),
+                    (30, 0.404),
+                ],
+            },
+        },
+        # Diagram 4, maximum transient thermal impedance, single pulse: (tp s, Zth K/W), from the PDF's vector paths
+        "zth_jc": [
+            (1e-5, 0.0177),
+            (1e-4, 0.0615),
+            (1e-3, 0.226),
+            (1e-2, 0.584),
+            (1e-1, 0.985),
+            (1.0, 1.0),
+        ],
+    }
+    # Fit: kp from the transconductance (93 S at 30 A: 144 A/V^2, which is 120 S at 50 A), vto from the gate
+    # plateau (4.1 V at 50 A), ksubthres from 345 uA at 2.5 V, rd + rs from 2.3 mOhm at 10 V.
+    vdmos = fit_vdmos(
+        vth=2.5,
+        i_th=345e-6,
+        gfs=120.0,
+        i_gfs=50.0,
+        v_plateau=4.1,
+        rds_on=2.3e-3,
+        vgs_on=10,
+        ciss=10500e-12,
+        coss=4690e-12,
+        crss=350e-12,
+        v_cap=15,
+        rg=3.1,
+        vsd=(0.8, 50),  # 1.1 V max at 50 A; no typical stated
+    )
+    # P-channel: ngspice's VDMOS takes a negative threshold with "pchan"
+    vdmos["vto"] = -vdmos["vto"]
+
+    conversion = "switch"
+
+    def rails(self, part: Part, an: Any) -> list[RailOut]:
+        """The drain as a supply, when the source is on one: the part as a high-side switch.
+
+        Without it the netlist checks do not know the net behind the switch as a rail, and every level and
+        load on it is skipped.  Nothing is claimed when gate, drain or source is on more than one net, when
+        the source is on no known rail, or when the drain is ground or a rail already.
+        """
+        nets = {
+            name: {p.net for p in part.pins.values() if p.clean_name == name}
+            for name in ("G", "D", "S")
+        }
+        if any(len(v) != 1 for v in nets.values()):
+            return []
+        src_net, out_net, gate = (next(iter(nets[k])) for k in ("S", "D", "G"))
+        src = an.rails.get(src_net)
+        if src is None or Board.is_ground(out_net) or out_net in an.rails:
+            return []
+        drop = 0.1  # 3 mOhm at the board's currents is millivolts; 0.1 V allowed at the low end
+        return [
+            RailOut(
+                out_net,
+                src.vmin - drop,
+                src.vnom,
+                src.vmax,
+                src_net,
+                f"{src_net} switched by {part.ref} {part.value} (P-channel, source on {src_net})",
+                gate,
+            )
+        ]

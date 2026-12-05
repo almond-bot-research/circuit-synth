@@ -27,8 +27,9 @@ from typing import Any
 from ..netlist import Board, Part
 from ..results import FAIL, INFO, PASS, SKIP, STOPS, WARN, Result
 from ..values import fmt
-from .base import PartModel, SwitchPath, register
-from .pindata import tmux1511
+from .base import Fidelity, I2CPort, PartModel, SwitchPath, register
+from .ics import strap
+from .pindata import tca9546a, tmux1511
 
 
 def _who(part: Part) -> str:
@@ -291,3 +292,163 @@ class TMUX1511(SignalSwitch):
     v_on_max = f"min(2*VDD, {tmux1511.V_SIGNAL_MAX})"
     v_off_max = tmux1511.V_POFF_MAX
     figures = "sections 5.5 and 5.6: RON 4.5 Ohm max, CON 6 pF max, COFF 4 pF max, IPOFF 2 uA max"
+
+
+@register
+class TCA9546A(SignalSwitch):
+    """Four-channel I2C switch: SCL to SCn and SDA to SDn, each channel closed by a bit that software writes.
+
+    The checks cannot know which bits are set, so every channel is taken as on whenever the part has its
+    supply (channels with no control pin): the bus is seen with all branches connected, which is the worst
+    case for its capacitance and for the current a driver sinks, and compares addresses that software may
+    never join.
+    """
+
+    name = "TCA9546A"
+    # Not the PCA9546A: same pinout and address, but a data sheet of its own, which SCPS205B does not name.
+    mpn = ("TCA9546A*",)
+    doc = tca9546a.DOC
+    summary = "4-channel I2C switch with reset, 1.65 V to 5.5 V"
+    pins = tca9546a.PINS
+    # (upstream pin, channel pin, no control pin: software closes a channel; taken as on whenever powered)
+    channels = tuple(
+        (up, f"{down}{n}", "")
+        for n in range(4)
+        for up, down in (("SCL", "SC"), ("SDA", "SD"))
+    )
+    supply_pin = "VCC"
+    r_on = tca9546a.R_ON_MAX
+    c_on = tca9546a.C_UPSTREAM_MAX + tca9546a.C_CHANNEL_MAX
+    c_off = tca9546a.C_CHANNEL_MAX
+    leak_off = None  # 1 uA is given for VCC 1.65 V to 5.5 V only: no figure for the part without its supply
+    off_protected = False
+    v_on_max = 6.0  # recommended operating conditions: SCL, SDA up to 6 V
+    v_off_max = None
+    figures = "section 6.5: RON 70 Ohm max at VCC 1.65 V to 1.95 V, Cio(OFF) 19 pF and 8 pF max"
+    fidelity = Fidelity(
+        "pin data",
+        captures=(
+            "the address 0x70 + A2 A1 A0 on SCL / SDA, each address pin tied directly to VCC or ground "
+            "(section 8.6.1, figure 13)",
+            "each channel as a pass switch from SCL to SCn and from SDA to SDn: 70 Ohm at the most in series at "
+            "VCC 1.65 V to 1.95 V, 19 pF + 8 pF at the most when closed (section 6.5); the I2C and level checks "
+            "follow a bus through it",
+            "every channel taken as on whenever the part has its supply: software closes them, and the netlist "
+            "cannot know which. The bus is seen with all branches connected, the worst case for its capacitance "
+            "and for the current a driver sinks",
+            "a pull-up of its own on every channel line in use: the pass transistor carries a high level only up "
+            "to Vpass, 0.5 V to 1.1 V at VCC 1.65 V to 1.95 V (sections 6.5, 9.2.2)",
+            "supply 1.65 V to 5.5 V; pins to 7 V absolute maximum, SCL and SDA to 6 V in operation; input "
+            "thresholds 0.3 and 0.7 x VCC; SDA sinks 3 mA at 0.4 V (sections 6.1, 6.3, 6.5)",
+        ),
+        omits=(
+            "which channels software closes: addresses on branches that are never joined are compared with each "
+            "other",
+            "isolation with the supply off: the data sheet gives the pin leakage (1 uA) for VCC 1.65 V to 5.5 V "
+            "only and no figure for VCC at 0 V, so none is claimed",
+            "the rise above Vpass on a side whose own pull-up is weak: the checks add the pull-ups of all joined "
+            "nets, which is right for the low level and for the sink current and optimistic there",
+            "the RESET input beyond its levels, the control register and the bus timing; no SPICE model",
+        ),
+        figures=(
+            "sections 6.1, 6.3, 6.5",
+            "section 8.6.1, figure 13",
+            "section 9.2.2",
+        ),
+        origin="written from Texas Instruments SCPS205B (TCA9546A), rev B",
+    )
+
+    def facts(self, part: Part, an: Any) -> dict[str, Any]:
+        """The channels, and the address the straps on A2 to A0 set (None when one is not tied directly)."""
+        out = super().facts(part, an)
+        bits: int | None = 0
+        texts = []
+        for n in range(3):
+            kind, _ohms, text = strap(part, f"A{n}", an)
+            texts.append(f"A{n} {text}")
+            if bits is None:
+                continue
+            if kind == "rail":
+                bits |= 1 << n
+            elif kind != "gnd":
+                bits = None
+        out["i2c_address"] = None if bits is None else 0x70 | bits
+        out["addr_strap"] = ", ".join(texts)
+        return out
+
+    def i2c(self, part: Part, an: Any) -> list[I2CPort]:
+        """The part as a target on its upstream bus, at the address of its straps."""
+        f = an.facts(part)
+        scl = next((p.net for p in part.pins_named("SCL")), None)
+        sda = next((p.net for p in part.pins_named("SDA")), None)
+        if f["i2c_address"] is None or not scl or not sda:
+            return []
+        return [
+            I2CPort(
+                scl,
+                sda,
+                (f["i2c_address"],),
+                tca9546a.C_UPSTREAM_MAX,
+                "target",
+                f"{part.ref} {f['addr_strap']}",
+            )
+        ]
+
+    def checks(self, part: Part, an: Any) -> list[Result]:
+        """The switch's rows, the address straps, and a pull-up on every channel line in use."""
+        rows = super().checks(part, an)
+        who = _who(part)
+        f = an.facts(part)
+        ok = f["i2c_address"] is not None
+        rows.append(
+            Result(
+                "",
+                f"{who}: address straps",
+                PASS if ok else FAIL,
+                f["addr_strap"] + (f": 0x{f['i2c_address']:02X}" if ok else ""),
+                "A2 to A0 tied directly to VCC or ground",
+                f"{self.doc}, section 8.6.1, figure 13",
+            )
+        )
+        # A used channel needs a pull-up of its own: the pass transistor carries a high only up to Vpass.
+        lo, _typ, hi = tca9546a.V_PASS_1V8
+        for n in range(4):
+            for name in (f"SC{n}", f"SD{n}"):
+                for pin in part.pins_named(name):
+                    if Board.is_unconnected(pin.net):
+                        continue
+                    ups = [
+                        (other, ohms, by)
+                        for other, ohms, by in an.pulls(pin.net, through=False)
+                        if not Board.is_ground(other) and an.rail(other) is not None
+                    ]
+                    rows.append(
+                        Result(
+                            "",
+                            f"{who}: pull-up on {name} ({pin.net})",
+                            PASS if ups else FAIL,
+                            (
+                                ", ".join(
+                                    f"{by} {ohms / 1e3:.3g} kOhm to {other}"
+                                    for other, ohms, by in ups
+                                )
+                                if ups
+                                else "none on this side of the switch"
+                            ),
+                            "a pull-up on every channel line in use",
+                            f"{self.doc}, section 6.5 (Vpass {lo} V to {hi} V at VCC 1.65 V to 1.95 V) and section 9.2.2",
+                            "The switch passes a high level only up to Vpass; the channel's own resistor takes the line to its rail.",
+                        )
+                    )
+        rows.append(
+            Result(
+                "",
+                f"{who}: channels",
+                INFO,
+                "taken as on whenever the part is powered: software closes them, and the netlist cannot know which",
+                "",
+                self.doc,
+                "No isolation is claimed with VCC at 0 V: the data sheet gives no leakage figure for that state.",
+            )
+        )
+        return rows

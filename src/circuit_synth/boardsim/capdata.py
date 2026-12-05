@@ -582,6 +582,26 @@ INDUCTORS: dict[str, InductorData] = {
         isat_drop=0.2,
         source="Vishay IHLP-4040DZ-01 data sheet: 1.5 uH +/-20 %, DCR 5.3 mOhm typ / 5.8 max, heat rating current 15 A, saturation current 27.5 A; saturation current: about 20 % inductance drop (the data sheet's note)",
     ),
+    # Same case, two series: the -01 keeps its inductance to twice the current, the -11 has the lower resistance.
+    "IHLP6767GZER3R3M01": InductorData(
+        3.68e-3,
+        3.88e-3,
+        isat=54.0,
+        irms=28.0,
+        tol=0.20,
+        isat_drop=0.2,
+        source="Vishay IHLP-6767GZ-01 data sheet (document 34000): 3.3 uH +/-20 %, DCR 3.68 mOhm typ / 3.88 max, heat rating current 28 A (40 K rise), saturation current 54 A (inductance down 20 %); no SRF in the table",
+    ),
+    "IHLP6767GZER3R3M11": InductorData(
+        2.79e-3,
+        2.93e-3,
+        isat=27.0,
+        irms=35.0,
+        srf=16e6,
+        tol=0.20,
+        isat_drop=0.2,
+        source="Vishay IHLP-6767GZ-11 data sheet (document 34282): 3.3 uH +/-20 %, DCR 2.79 mOhm typ / 2.93 max, heat rating current 35 A (40 K rise), saturation current 27 A (inductance down 20 %), SRF 16 MHz",
+    ),
     "74438356010": InductorData(
         12e-3,
         15e-3,

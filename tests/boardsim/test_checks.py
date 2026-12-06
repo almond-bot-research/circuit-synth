@@ -580,3 +580,86 @@ def test_every_group_runs_alone_and_names_its_rows(tmp_path, group):
     rows = run(tmp_path, board(), only=group)
     assert rows and all(r.check == group and r.name and r.status for r in rows)
     assert all(r.source for r in rows if r.status == FAIL)  # a failure names its source
+
+
+# --- an open-drain output whose pull-up is inside the part that reads it ----------------------------------------------
+#
+# A TPS3840 pulls its MR input up to its own VDD pin through 100 kOhm (SNVSB03E table 6.5, RMR, typ only; 7.3.3).
+# Here VDD is not on a rail: the supervisor watches V12 through a divider, 24 kOhm over 6.81 kOhm, so the pin sits
+# at 12 V x 6.81 / 30.81 = 2.652 V (2.520 V at 11.4 V, 2.785 V at 12.6 V).  A grounded-source FET pulls MR low.
+
+
+def sensed_supervisor(vdd: str = "VSENSE") -> list[dict]:
+    return [
+        h.part(
+            "U9",
+            "TPS3840DL30",
+            "sup_vin",
+            {
+                "1": ("~{RESET}", "EN"),
+                "5": ("CT", "CT"),
+                "4": ("~{MR}/NC", "MR_N"),
+                "3": ("GND", "GND"),
+                "2": ("VDD", vdd),
+            },
+            mpn="TPS3840DL30DBVR",
+        ),
+        h.capacitor("C86", "1µF ±10% 25V X7R", "c_ct", "CT"),
+        h.capacitor("C87", "100nF ±10% 50V X7R", "c_sup", vdd),
+        h.resistor("R31", "24kΩ ±1%", "r_top", "VSENSE", "V12"),
+        h.resistor("R32", "6.81kΩ ±1%", "r_bot", "VSENSE", "GND"),
+        h.resistor("R10", "100kΩ ±1%", "r_en", "EN", "VIN"),
+        h.part(
+            "Q37",
+            "BSS138P",
+            "q_mr",
+            {"1": ("G", "HOLD"), "2": ("S", "GND"), "3": ("D", "MR_N")},
+            mpn="BSS138P,215",
+        ),
+        h.resistor("R40", "10kΩ ±1%", "r_hold", "HOLD", "VIN"),
+    ]
+
+
+def test_an_internal_pull_up_ends_on_the_net_of_the_supply_pin_when_that_is_no_rail(
+    tmp_path,
+):
+    config = load_config(h.design(tmp_path, sensed_supervisor(), TOML))
+    an = Analysis(Board.load(config.netlist), config)
+    assert "VSENSE" not in an.rails
+    assert an.pulls("MR_N") == [("VSENSE", 100e3, "U9.MR/NC internal")]
+    sense, mr = an.level("VSENSE"), an.level("MR_N")
+    ratio = 6.81 / (24.0 + 6.81)
+    assert (sense.vmin, sense.vnom, sense.vmax) == pytest.approx(
+        (11.4 * ratio, 12.0 * ratio, 12.6 * ratio)
+    )
+    # nothing else on MR_N: no current in the 100 kOhm, the pin sits at the level of VDD
+    assert (mr.vmin, mr.vnom, mr.vmax) == pytest.approx(
+        (sense.vmin, sense.vnom, sense.vmax)
+    )
+    assert mr.how == "resistors" and mr.rails == {"V12"}
+
+
+def test_open_drain_output_onto_an_internal_pull_up_behind_a_divider_passes(tmp_path):
+    rows = run(tmp_path, sensed_supervisor(), only="opendrain")
+    assert not [r for r in rows if "MR_N" in r.name]
+    row = find(rows, "open-drain nets have a pull-up")
+    assert row.status == PASS and row.value == "2 nets checked, 0 without"
+    assert "the net its supply pin is on" in row.note
+
+
+@pytest.mark.parametrize(
+    "vdd, why",
+    [
+        (
+            "VFLOAT",
+            "nothing but a capacitor on the supply pin's net: no level to pull up to",
+        ),
+        ("GND", "the supply pin is on ground: the pull-up pulls nothing up"),
+    ],
+)
+def test_an_internal_pull_up_to_a_supply_pin_without_a_level_is_no_pull_up(
+    tmp_path, vdd, why
+):
+    rows = run(tmp_path, sensed_supervisor(vdd=vdd), only="opendrain")
+    row = find(rows, "MR_N: open-drain output without pull-up")
+    assert row.status == FAIL and row.value == "driven by Q37.D; read by U9.MR/NC", why

@@ -70,6 +70,24 @@ class LM5148(BuckModel):
         "vcc_uvlo_r": Param.of(3.3, 3.4, 3.5, "VCC UVLO rising, table 7.5"),
         "ton_min": Param.of(50e-9, 50e-9, 50e-9, "minimum on-time, typ"),
         "toff_min": Param.of(90e-9, 90e-9, 90e-9, "minimum off-time, typ"),
+        "vzc_sw": Param.of(
+            -5.5e-3,
+            -5.5e-3,
+            -5.5e-3,
+            "VZC-SW, zero-cross threshold on SW in diode emulation, table 7.5 (typ only)",
+        ),
+        "vzc_dis": Param.of(
+            100e-3,
+            100e-3,
+            100e-3,
+            "VZC-DIS, zero-cross threshold with PFM/SYNC = 0 V, 1000 SW cycles after the first HO pulse, table 7.5 (typ only)",
+        ),
+        "zc_cycles": Param.of(
+            1000,
+            1000,
+            1000,
+            "switching cycles from the first HO pulse to VZC-DIS, test condition of VZC-DIS in table 7.5",
+        ),
         "iq": Param.of(
             1e-3,
             1.5e-3,
@@ -87,13 +105,26 @@ class LM5148(BuckModel):
             "the power stage on the nets of the external FETs (input at the high-side drain, not at the controller's VIN pin) with their on-resistance",
             "3 ms soft start, power-good window (92 % / 110 %) with the 25 us filter, open-collector output",
             "input current from the output power; output impedance while off (body diodes of the FETs)",
+            "start-up into a pre-biased output (8.4.2): every start, also the one after a hiccup, begins in diode emulation, with the inductor current held at or above zero and the switch node high-impedance at zero; "
+            "nothing is taken from the output or returned to the input before the first HO pulse, which comes when the soft-start reference reaches the feedback voltage (figure 9-25: the output stays where it is, then rises)",
+            "the change to forced PWM with PFM/SYNC at ground: the zero-cross threshold on SW goes from VZC-SW (-5.5 mV) to VZC-DIS (100 mV) in the 1000 switching cycles after the first HO pulse (table 7.5), "
+            "and the reverse inductor current is limited to that threshold over the on-resistance of the low-side FET in the netlist; with PFM/SYNC at VDDA the part stays in diode emulation",
+            "the reverse-current limit acts on the inductor current itself, and the input current follows the switch-node voltage (power balance), so what the low-side FET sinks in forced PWM comes back out of the input pin of the stage",
         ),
         omits=(
             "switching ripple and the sampling effect of peak current mode above about a third of the switching frequency",
             "gate drive, dead time, switching losses, FET temperature",
-            "COMP-to-current offset voltage (not in the data sheet; 0.3 V assumed, which only shifts the COMP voltage)",
+            "COMP-to-current offset voltage (not in the data sheet; 0.3 V assumed). It shifts the COMP voltage, and with COMP's ground clamp it sets how much reverse current the loop can ask for in forced PWM: "
+            "a peak of -0.3 V / (GCS x RS), the average lower by the slope ramp and half the ripple. The data sheet gives no figure for either",
             "error amplifier output resistance (not in the data sheet; 20 MOhm assumed: sets only the DC gain)",
-            "pre-biased start-up in diode emulation; spread spectrum; thermal shutdown",
+            "the shape of the change from diode emulation to forced PWM: 8.4.2 says gradual and table 7.5 gives the two ends, typical values only; a straight line over the 1000 cycles is assumed, "
+            "and the first HO pulse is taken as the first cycle whose averaged duty cycle is above zero (whether the part issues minimum on-time pulses before that is not stated). "
+            "If it does, the 1000 cycles can run out while the soft-start reference is still below a pre-biased output, and the part then takes current back from that output: this model does not show it",
+            "a negative current limit as such: the data sheet names none. VZC-DIS over the low-side RDS(on) (typical, 25 degC) is used as the limit; whether the comparator still acts at 100 mV or is switched off is not stated. "
+            "The comparator sees the valley of the current, the model limits the average: half the ripple more reverse current than the part",
+            "an output above the set point before the start: there is no HO pulse, so the model stays in diode emulation until the output has come down",
+            "pulse skipping and sleep at light load in diode emulation mode (PFM/SYNC at VDDA): the model only keeps the current from reversing",
+            "spread spectrum; thermal shutdown",
             "the soft-start clamp to FB + 150 mV after sixteen overcurrent events (8.3.12.1): recovery from an overload is the plain loop's",
         ),
         figures=(
@@ -104,6 +135,9 @@ class LM5148(BuckModel):
             "8.3.11 equation 9 (slope compensation)",
             "8.3.12 hiccup",
             "8.3.4 power good",
+            "8.4.2 diode emulation at a pre-biased start-up, gradual change from DCM to CCM",
+            "table 7.5 VZC-SW and VZC-DIS (zero-cross thresholds)",
+            "figure 9-25 pre-biased start-up (12 V output from 5 V at 48 V in)",
         ),
     )
 
@@ -154,6 +188,45 @@ class LM5148(BuckModel):
     def slope_i(self, fsw: float, r_sense: float) -> float:
         """Slope compensation referred to the inductor current, A/s (equation 9: LO-IDEAL = VOUT x RS / (24 x FSW))."""
         return 24 * fsw / (r_sense * 1e3)
+
+    def forced_pwm(self, part: Part, board: Board) -> bool:
+        """PFM/SYNC at VDDA selects diode emulation; at ground, forced PWM (8.4.2).
+
+        Anything else on the pin (a clock) counts as forced PWM: the data
+        sheet does not say which mode a synchronised part is in, and forced
+        PWM is the one that lets current flow back.
+        """
+        net, vdda = u.pin_net(part, "PFM/SYNC"), u.pin_net(part, "VDDA")
+        if net is None or vdda is None or Board.is_ground(net):
+            return True
+        return net != vdda and all(
+            other != vdda for _r, _val, other in u.resistors(board, net)
+        )
+
+    @staticmethod
+    def low_side_rds(st: Stage) -> float | None:
+        """Typical on-resistance of the low-side FETs (drain on the switch node) in parallel; None without a model."""
+        from . import find
+
+        g = 0.0
+        for q in st.fets:
+            nets = {pin.clean_name: pin.net for pin in q.pins.values()}
+            if nets.get("D") != st.sw:
+                continue
+            model = find(q)
+            rds = model.ratings.get("rds_on") if model is not None else None
+            if not rds:
+                return None
+            g += 1 / rds
+        return 1 / g if g else None
+
+    def zero_cross_ohms(self, part: Part, board: Board, st: Stage) -> float:
+        """Resistance across which the zero-cross comparator reads the inductor current on SW.
+
+        The low-side FET of the netlist at the typical on-resistance of
+        its model; the stage's own figure where it has no model.
+        """
+        return self.low_side_rds(st) or self.stage_rds(st)[1]
 
     def uvlo(self, part: Part, an: Any) -> dict[str, Any] | None:
         en = u.pin_net(part, "EN")
@@ -230,6 +303,13 @@ class LM5148(BuckModel):
                         else None
                     )
         f["fets"] = st.fets
+        # Reverse inductor current the low-side FET sinks at most, A: none in diode emulation, and in forced PWM
+        # the zero-cross threshold of table 7.5 over its on-resistance.
+        f["i_reverse"] = (
+            self.params["vzc_dis"].typ / self.zero_cross_ohms(part, board, st)
+            if self.forced_pwm(part, board)
+            else 0.0
+        )
         boot = u.pin_net(part, "CBOOT")
         if boot:
             f["c_boot"] = u.cap_total(board, boot, st.sw)
@@ -472,13 +552,84 @@ class LM5148(BuckModel):
             f"R{x}_ea {comp} 0 20meg",
             # COMP clamps: 2.1 V at the top, ground at the bottom, held at ground while off
             f"B{x}_cl {comp} 0 I = max(v({comp}) - 2.1, 0)*0.1 + min(v({comp}), 0)*0.1 + (v({x}_run) > 0.5 ? 0 : v({comp})*0.01)",
-            # The command is what COMP asks for; the 2.1 V clamp bounds it.  The current limit is a separate
-            # comparator on the sense voltage itself (8.3.12.1) and acts on the duty cycle, see spice_duty.
+            # The command is what COMP asks for; its two clamps bound it (2.1 V, and ground: a peak of -0.3 V x k).
+            # The current limit is a separate comparator on the sense voltage itself (8.3.12.1) and acts on the
+            # duty cycle, see spice_duty.  The command is a peak: the average current lies below it by the slope
+            # ramp and half the ripple, so a clamp here does not bound the inductor current.  What bounds the
+            # reverse current is the zero-cross comparator on the switch node, see spice_switch_node.
             f"B{x}_icr {x}_icr 0 V = (v({comp}) - 0.3)*{k:.6g}",
-            f"B{x}_ic {x}_ic 0 V = v({x}_run) > 0.5 ? min(max(v({x}_icr), {-self.negative_limit:.6g}), {(2.1 - 0.3) * k:.6g}) : 0",
+            f"B{x}_ic {x}_ic 0 V = v({x}_run) > 0.5 ? min(v({x}_icr), {(2.1 - 0.3) * k:.6g}) : 0",
         )
 
-    negative_limit = 30.0  # forced PWM: the valley current may go negative; the data sheet gives no negative limit
+    # Not used by this model (the generic loop's figure): the reverse current is limited where the part limits it,
+    # by the zero-cross threshold over the low-side FET (facts["i_reverse"]).
+    negative_limit = math.inf
+
+    def spice_switch_node(
+        self,
+        part: Part,
+        deck: Any,
+        st: Stage,
+        x: str,
+        vin: str,
+        mid: str,
+        l_val: float,
+        r_series: float,
+        fsw: float,
+    ) -> tuple[str, str]:  # noqa: PLR0913
+        """The switch node with the zero-cross comparator: the inductor current does not fall below a floor.
+
+        Diode emulation switches the low-side FET off when the current
+        through it reverses; the switch node is then at neither rail and
+        the inductor current stays at zero.  Averaged, that is a switch
+        node whose voltage is the duty cycle times the input, or what
+        holds the current at the floor, whichever is higher.  The current
+        is led to the floor with a fifth of the switching frequency as
+        bandwidth, like the generic inner loop leads it to its command.
+
+        The floor is zero from every start until the first HO pulse
+        (8.4.2: diode emulation is engaged at a pre-biased start-up).
+        With PFM/SYNC at ground the zero-cross threshold then goes from
+        VZC-SW to VZC-DIS in ``zc_cycles`` switching cycles (table 7.5; a
+        straight line is assumed for the "gradual change" of 8.4.2), and
+        the floor is that threshold over the low-side on-resistance.
+        With PFM/SYNC at VDDA the floor stays at zero.
+
+        The input carries the inductor current for the part of the period
+        the node is at the input: the node voltage over the input voltage.
+        """
+        d_vin = f"v({x}_d)*v({vin})"
+        if deck.variant(part, "avg") == "ac":
+            return d_vin, f"v({x}_d)"  # small signal around a forward current
+        p = lambda key: deck.p(part, key)  # noqa: E731
+        board = deck.board
+        if self.forced_pwm(part, board):
+            r_zc = self.zero_cross_ohms(part, board, st)
+            v0, v1 = p("vzc_sw"), p("vzc_dis")
+            if self.low_side_rds(st) is None:
+                deck.notes.append(
+                    f"{part.ref}: no on-resistance on file for the low-side FET; reverse-current limit of forced PWM with {fmt(r_zc, 'Ohm')}"
+                )
+            deck.add(
+                # The first HO pulse of this start: a latch, cleared while the controller is off.
+                f"B{x}_ho 0 {x}_ho I = v({x}_run) > 0.5 ? (v({x}_dr) > 1m ? (1 - v({x}_ho))*1m : 0) : -v({x}_ho)*1m",
+                f"C{x}_ho {x}_ho 0 1n",
+                f"R{x}_ho {x}_ho 0 1e12",
+                # Progress of the change to forced PWM, 0 to 1 in zc_cycles switching cycles after that pulse.
+                f"B{x}_zc 0 {x}_zc I = v({x}_run) > 0.5 ? ((v({x}_ho) > 0.5) && (v({x}_zc) < 1) ? {fsw / p('zc_cycles') * 1e-6:.6g} : 0) : -v({x}_zc)*0.1",
+                f"C{x}_zc {x}_zc 0 1u",
+                f"R{x}_zc {x}_zc 0 1e12",
+                # Floor of the inductor current, A: the zero-cross threshold over the low-side FET, never above zero.
+                f"B{x}_ifl {x}_ifl 0 V = -max({v0:.6g} + {v1 - v0:.6g}*min(max(v({x}_zc), 0), 1), 0)/{r_zc:.6g}",
+            )
+        else:
+            deck.add(f"V{x}_ifl {x}_ifl 0 DC 0")
+        wf = 2 * math.pi * fsw / 5
+        deck.add(
+            f"B{x}_th {x}_th 0 V = max({d_vin}, min(v({mid}) + i(V{x}_sns)*{r_series:.6g}"
+            f" + {l_val * wf:.6g}*(v({x}_ifl) - i(V{x}_sns)), v({vin})))"
+        )
+        return f"v({x}_th)", f"v({x}_th)/max(v({vin}), 0.5)"
 
     def spice_duty(
         self,

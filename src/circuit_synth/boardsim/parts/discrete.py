@@ -18,7 +18,7 @@ SPICE, from the simulated voltage and current (:mod:`..soa`).
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, NamedTuple
 
 from ..netlist import Board, Part, Pin
 from ..results import FAIL, MARGIN, PASS, SKIP, STOPS, WARN, Result
@@ -468,6 +468,34 @@ class Diode(PartModel):
     def pin_spec(self, pin: Pin, part: Part | None = None) -> PinSpec | None:
         return PinSpec(pin.clean_name, ANALOG)
 
+    def forward_max(self, amps: float) -> float | None:
+        """The highest forward voltage of a rectifier that carries up to ``amps``; None when the data sheet has none.
+
+        The figure of the lowest current the data sheet lists at or above
+        ``amps`` (of the highest listed current above them all): the
+        forward voltage rises with the current, so that figure is not
+        exceeded.  A point with a typical value only counts 0.3 V more
+        than it, as in :meth:`rails`.  None as well for a zener, a TVS and
+        a bidirectional part: not a rectifier.
+        """
+        r = self.ratings
+        points = r.get("vf")
+        if (
+            not isinstance(points, list)
+            or "vz" in r
+            or "vrwm" in r
+            or self.bidirectional
+        ):
+            return None
+        listed = sorted(
+            (p[0], p[2] if p[2] is not None else p[1] + 0.3)
+            for p in points
+            if p[2] is not None or p[1] is not None
+        )
+        if not listed:
+            return None
+        return next((v for i, v in listed if i >= amps), listed[-1][1])
+
     conversion = (
         "linear"  # a rail made through a diode draws its current from the anode's rail
     )
@@ -745,6 +773,22 @@ class Led(PartModel):
         return PinSpec(pin.clean_name, ANALOG)
 
 
+class BasePath(NamedTuple):
+    """What a transistor's base is pulled through: resistors in series, behind a diode or not."""
+
+    far: str  # the net the path ends on
+    ohms: float  # the resistors of the path, added
+    refs: str  # their references, "R1" or "R1 + R2"
+    diode: str = ""  # "D1 BAT46W" when a diode is in series, anode on the base
+    drop: float = 0.0  # that diode's highest forward voltage at the path's current
+
+    @property
+    def name(self) -> str:
+        """The path as a row names it: "R1 100 kΩ", or "R1 100 kΩ behind D1 BAT46W, 0.45 V"."""
+        text = f"{self.refs} {fmt(self.ohms, 'Ω')}"
+        return f"{text} behind {self.diode}, {self.drop:g} V" if self.diode else text
+
+
 class Bjt(PartModel):
     """Small-signal bipolar transistor as a Gummel-Poon model from the data sheet's hFE, VBE and capacitances.
 
@@ -843,24 +887,75 @@ class Bjt(PartModel):
 
     # ------------------------------------------------------------ a PNP that switches a rail
 
-    def _base_resistors(
-        self, part: Part, an: Any, base: str, emitter: str
-    ) -> tuple[list[tuple[str, float, str]], list[tuple[str, float, str]]]:
-        """Resistors on the base net, each as (far net, ohms, reference): those that can pull the base below the emitter, and the others.
+    @staticmethod
+    def _series(an: Any, net: str) -> list[tuple[str, float, str]]:
+        """Resistors on a net, each followed through the resistors in series with it: (far net, ohms, references).
 
-        The others end on the emitter's own rail, or on a copy of it
-        through a fuse, a ferrite or a link: that end is never below the emitter.
+        A net with nothing on it but two resistors joins them in series.
+        The path ends on the first net that is a rail, ground, or has
+        anything else on it.
+        """
+        out = []
+        for first, _pin in an.board.on_net(net):
+            ohms, refs, seen, here, part = 0.0, [], {net}, net, first
+            while True:
+                plain = part.prefix == "R" and len(part.pins) == 2
+                val = try_of(part) if plain else None
+                if val is None or val.unit != "ohm" or val.nominal <= 0:
+                    break
+                far = part.other_net(here)
+                if far in seen:
+                    break
+                ohms, here = ohms + val.nominal, far
+                refs.append(part.ref)
+                seen.add(far)
+                on = an.board.on_net(far)
+                if far in an.rails or Board.is_ground(far) or len(on) != 2:
+                    break
+                part = next(p for p, _pin in on if p.ref != part.ref)
+            if refs and here != net:
+                out.append((here, ohms, " + ".join(refs)))
+        return out
+
+    def _base_paths(
+        self, part: Part, an: Any, base: str, emitter: str
+    ) -> tuple[list[BasePath], list[BasePath]]:
+        """What is on the base net of a PNP: the paths that can pull the base below the emitter, and the resistors that cannot.
+
+        A path is a resistor on the base net with the resistors in series
+        with it, or the same behind a rectifier diode whose anode is on
+        the base net: the diode takes its forward voltage
+        (:meth:`Diode.forward_max` at the emitter rail's highest voltage
+        across the path's resistors) out of the base drive.
+
+        The resistors that cannot end on the emitter's own rail, or on a
+        copy of it through a fuse, a ferrite or a link: that end is never
+        below the emitter.  A path behind a diode that ends there is left
+        out: the diode blocks the current from that rail into the base.
         """
         down, up = [], []
         own = an.root(emitter)
+        for far, ohms, refs in self._series(an, base):
+            (up if an.root(far) == own else down).append(BasePath(far, ohms, refs))
+        v_top = an.rails[emitter].vmax if emitter in an.rails else 0.0
         for other, _pin in an.board.on_net(base):
-            if other.prefix != "R" or len(other.pins) != 2:
+            model = an.model(other)
+            if not isinstance(model, Diode):
                 continue
-            val = try_of(other)
-            far = other.other_net(base)
-            if val is None or val.unit != "ohm" or val.nominal <= 0 or far == base:
-                continue
-            (up if an.root(far) == own else down).append((far, val.nominal, other.ref))
+            for anode, cathode in model.pairs:
+                try:
+                    a_net, k_net = _pin_net(other, anode), _pin_net(other, cathode)
+                except KeyError:
+                    continue
+                if a_net != base or k_net in (base, emitter):
+                    continue
+                for far, ohms, refs in self._series(an, k_net):
+                    drop = model.forward_max(v_top / ohms)
+                    if drop is None or far == base or an.root(far) == own:
+                        continue
+                    down.append(
+                        BasePath(far, ohms, refs, f"{other.ref} {other.value}", drop)
+                    )
         return down, up
 
     def high_side(self, part: Part, an: Any) -> list[HighSide]:
@@ -868,10 +963,10 @@ class Bjt(PartModel):
 
         The mirror image of the grounded-emitter NPN.  It counts when
         the data sheet's saturation figures are in ``ratings`` and a
-        resistor can pull the base below the emitter.  Left out: a
-        transistor whose base is on its emitter or its collector, and one
-        whose base resistors all end on the emitter's own rail (it never
-        turns on).
+        resistor can pull the base below the emitter, directly or behind
+        a series diode (:meth:`_base_paths`).  Left out: a transistor
+        whose base is on its emitter or its collector, and one whose base
+        resistors all end on the emitter's own rail (it never turns on).
         """
         r = self.ratings
         if self.kind != "pnp" or not {"vce_sat", "vce_sat_ic"} <= set(r):
@@ -882,7 +977,7 @@ class Bjt(PartModel):
             return []
         if len({e, b, c}) != 3 or e not in an.rails:
             return []
-        if not self._base_resistors(part, an, b, e)[0]:
+        if not self._base_paths(part, an, b, e)[0]:
             return []
         pin = next(
             p
@@ -923,7 +1018,7 @@ class Bjt(PartModel):
         hs, r = mine[0], self.ratings
         who = f"{part.ref} {part.value} ({part.address})"
         rail = an.rails[hs.supply]
-        down, up = self._base_resistors(part, an, hs.control, hs.supply)
+        down, up = self._base_paths(part, an, hs.control, hs.supply)
         if "vceo" in r:
             ok = rail.vmax <= r["vceo"]
             out.append(
@@ -951,24 +1046,29 @@ class Bjt(PartModel):
         vbe = r.get("vbe_max", 0.8)
         gain_max, ic_max = r.get("vce_sat_gain"), r["vce_sat_ic"]
         if gain_max:
-            ib = sum((rail.vmin - vbe) / ohms for _far, ohms, _ref in down) - sum(
-                vbe / ohms for _far, ohms, _ref in up
+            ib = sum((rail.vmin - vbe - p.drop) / p.ohms for p in down) - sum(
+                vbe / p.ohms for p in up
             )
             gain = ic["min"] / ib if ib > 0 else math.inf
             ok = ic["max"] <= ic_max and gain <= gain_max
             soft = ic["max"] <= ic_max and gain <= r.get("hfe", (0.0,))[0]
             base = ", ".join(
-                f"{ref} {fmt(ohms, 'Ω')} "
-                + ("to ground" if Board.is_ground(far) else f"with {far} at 0 V")
-                for far, ohms, ref in down
+                f"{p.name}{',' if p.diode else ''} "
+                + ("to ground" if Board.is_ground(p.far) else f"with {p.far} at 0 V")
+                for p in down
             )
             detail = f"The level of {hs.net} is taken as {hs.supply} less {hs.drop:g} V while the transistor is on. "
-            if len(down) == 1 and not up and not Board.is_ground(down[0][0]):
-                far, ohms, ref = down[0]
-                need = vbe + ic["max"] / gain_max * ohms
+            if len(down) == 1 and not up and not Board.is_ground(down[0].far):
+                one = down[0]
+                need = vbe + one.drop + ic["max"] / gain_max * one.ohms
+                parts = (
+                    f"VBE up to {vbe:g} V, up to {one.drop:g} V across {one.diode.split()[0]}, plus"
+                    if one.diode
+                    else f"VBE up to {vbe:g} V plus"
+                )
                 detail += (
-                    f"It is on while {far} is below {hs.supply}: IC/IB = {gain_max:g} is reached with {need:.2f} V between the two "
-                    f"(VBE up to {vbe:g} V plus IC/{gain_max:g} across {ref}); with less the transistor is in its active region and the level is lower. "
+                    f"It is on while {one.far} is below {hs.supply}: IC/IB = {gain_max:g} is reached with {need:.2f} V between the two "
+                    f"({parts} IC/{gain_max:g} across {one.refs}); with less the transistor is in its active region and the level is lower. "
                 )
             detail += "The base current is taken with the far end of the base resistor at 0 V. Not checked here: the base above the emitter (VEBO), and anything during a transition."
             out.append(
@@ -992,16 +1092,40 @@ class Bjt(PartModel):
                     "" if ok else "a smaller base resistor",
                 )
             )
-        # Off: the collector-base leakage leaves through the base resistors and biases the transistor on.
-        resistors = down + up
+        # Off: the collector-base leakage leaves through the base resistors and biases the transistor on.  It flows
+        # into the base: against a diode whose anode is on the base, so the resistors behind one carry none of it.
+        resistors = [p for p in down + up if not p.diode]
+        blocked = sorted({p.diode.split()[0] for p in down if p.diode})
         if (
             "icbo_max" in r
             and "vbe_on" in r
-            and resistors
-            and not any(Board.is_ground(far) for far, _ohms, _ref in resistors)
+            and not resistors
+            and blocked
+            and not any(Board.is_ground(p.far) for p in down)
         ):
-            r_par = 1.0 / sum(1.0 / ohms for _far, ohms, _ref in resistors)
-            names = ", ".join(f"{ref} {fmt(ohms, 'Ω')}" for _far, ohms, ref in resistors)
+            out.append(
+                Result(
+                    "",
+                    f"{who}: off while its base is not pulled",
+                    FAIL,
+                    f"cut-off current up to {fmt(r['icbo_max'], 'A')} at 25 °C has no way out of the base but the base-emitter junction: "
+                    f"{', '.join(blocked)} blocks it",
+                    f"base-emitter voltage <= {r['vbe_on']:g} V at 25 °C (below that the collector current is well under 1 µA)",
+                    self.doc,
+                    "The collector-base leakage flows into the base. Every resistor on the base is behind a diode that blocks this direction, "
+                    "so the current comes through the emitter and the transistor multiplies it by its current gain.",
+                    MARGIN,
+                    "a resistor from the base to the emitter",
+                )
+            )
+        elif (
+            "icbo_max" in r
+            and "vbe_on" in r
+            and resistors
+            and not any(Board.is_ground(p.far) for p in down + up)
+        ):
+            r_par = 1.0 / sum(1.0 / p.ohms for p in resistors)
+            names = ", ".join(p.name for p in resistors)
             cold = r["icbo_max"] * r_par
             hot_at, hot = self._icbo_hot() or (None, None)
             ok = cold <= r["vbe_on"]
@@ -1020,6 +1144,11 @@ class Bjt(PartModel):
                     self.doc,
                     "With the far end of the base resistor at the emitter's level, the collector-base leakage flows through it and biases the transistor on. "
                     "Judged at 25 °C, like every model here."
+                    + (
+                        f" {', '.join(blocked)} blocks this current: the resistors behind it carry none of it."
+                        if blocked
+                        else ""
+                    )
                     + (
                         f" The {hot_at:g} °C figure is given for a transistor that runs hot: it then conducts at a lower base-emitter voltage than at 25 °C, "
                         "and the data sheet states no leakage between the two temperatures."

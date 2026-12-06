@@ -330,3 +330,113 @@ def test_a_150_v_pnp_is_judged_on_its_own_data_sheet(tmp_path):
     gate = find(rows, "Q2 BSS138P (q_en): gate level when off")
     assert gate.status == FAIL
     assert gate.value.startswith("up to 2.50 V (cut-off current of Q1 MMBT5401, 50 µA (ICBO at 100 °C)")
+
+
+# --- a diode in series with the base resistor ----------------------------------------------------------------------------
+#
+# The base is pulled below the emitter through a Schottky diode (BAT46W, anode on the base) and then the resistor:
+# the diode keeps the base-emitter junction from being reverse-biased when VSW is above VIN.  The transistor is a
+# switch all the same; the diode takes its forward voltage out of the base drive.  Vishay 86406 (BAT46W) gives
+# maxima only: 0.25 V at 0.1 mA, 0.45 V at 10 mA, 1.0 V at 250 mA.  The base path carries 30 V / 100 kOhm = 0.3 mA
+# at the most, so the figure is that of the lowest listed current above it: 0.45 V.
+
+
+def diode_board(reverse: bool = False, r_be: bool = False, series: str | None = None, **kw) -> list[dict]:
+    """``board()`` with D1 between the base and its resistor R1; ``series`` adds a second resistor R8 behind R1."""
+    a, k = ("IL_BD", "IL_B") if reverse else ("IL_B", "IL_BD")
+    parts = [p for p in board(**kw) if p["ref"] != "R1"]
+    parts.append(h.part("D1", "BAT46W", "d_b", {"1": ("K", k), "2": ("A", a)}, mpn="BAT46W-E3-18"))
+    if series:
+        parts += [
+            h.resistor("R1", kw.get("r_base", "100kΩ ±1%"), "r_b", "IL_BD", "IL_BM"),
+            h.resistor("R8", series, "r_b2", "IL_BM", kw.get("base_to", "VSW")),
+        ]
+    else:
+        parts.append(h.resistor("R1", kw.get("r_base", "100kΩ ±1%"), "r_b", "IL_BD", kw.get("base_to", "VSW")))
+    if r_be:
+        parts.append(h.resistor("R7", "47kΩ ±1%", "r_be", "IL_B", "VIN"))
+    return parts
+
+
+def test_the_diodes_highest_forward_voltage_at_a_current(tmp_path):
+    an = analysis(tmp_path, diode_board())
+    model = find_model(an.board.parts["D1"])
+    # the lowest listed current at or above the one asked for; the highest listed above them all
+    assert [model.forward_max(amps) for amps in (50e-6, 0.1e-3, 0.3e-3, 10e-3, 0.1, 1.0)] == [0.25, 0.25, 0.45, 0.45, 1.0, 1.0]
+
+
+def test_a_pnp_whose_base_is_pulled_through_a_series_diode_is_a_switch(tmp_path):
+    an = analysis(tmp_path, diode_board())
+    part = an.board.parts["Q1"]
+    (one,) = find_model(part).high_side(part, an)
+    assert (one.net, one.supply, one.control) == ("IL_C", "VIN", "IL_B")
+    assert list(an.high_sides()) == ["IL_C"]
+    assert an.level("IL_C").vmin == pytest.approx(17.7)
+    rows = run(tmp_path / "r", diode_board())
+    drive = find(rows, "Q2 BSS138P (q_en): gate drive when on")
+    # as without the diode: 17.7 V x 49.9 / 249.9 = 3.53 V on the gate
+    assert drive.status == PASS and "gate at 3.53 V or more" in drive.value
+
+
+def test_the_diodes_drop_comes_off_the_base_drive(tmp_path):
+    sat = find(run(tmp_path, diode_board()), "Q1 SBC856B (q_il): saturation when on")
+    # IB = (18 V - 0.82 V - 0.45 V) / 100 kOhm = 167 uA (172 uA without the diode); IC at 18 V 70.8 uA: 0.42.
+    assert sat.status == PASS
+    assert sat.value == (
+        "collector current 120 µA (R2 200 kΩ); "
+        "base current 167 µA (R1 100 kΩ behind D1 BAT46W, 0.45 V, with VSW at 0 V): IC/IB = 0.42"
+    )
+    # IC/IB = 20 needs 0.82 V + 0.45 V + 6 uA x 100 kOhm between the two rails.
+    assert "IC/IB = 20 is reached with 1.87 V between the two" in sat.note
+    assert "VBE up to 0.82 V, up to 0.45 V across D1, plus IC/20 across R1" in sat.note
+
+
+def test_resistors_in_series_behind_the_diode_add_up(tmp_path):
+    parts = diode_board(series="100kΩ ±1%")
+    an = analysis(tmp_path / "a", parts)
+    assert list(an.high_sides()) == ["IL_C"]
+    sat = find(run(tmp_path, parts), "Q1 SBC856B (q_il): saturation when on")
+    # (18 V - 0.82 V - 0.45 V) / 200 kOhm = 83.7 uA; 70.8 uA / 83.7 uA = 0.85
+    assert sat.status == PASS
+    assert "base current 83.7 µA (R1 + R8 200 kΩ behind D1 BAT46W, 0.45 V, with VSW at 0 V): IC/IB = 0.85" in sat.value
+
+
+@pytest.mark.parametrize(
+    "parts, why",
+    [
+        (diode_board(reverse=True), "the diode's cathode is on the base: it blocks the base current"),
+        (diode_board(base_to="VIN"), "the path ends on the emitter's own rail: never on"),
+        (
+            [p for p in diode_board() if p["ref"] != "R1"]
+            + [h.part("JP9", "SolderJumper_2_Bridged", "jp", {"1": ("A", "IL_BD"), "2": ("B", "VSW")})],
+            "no resistor behind the diode: nothing sets the base current",
+        ),
+    ],
+)
+def test_a_diode_path_that_cannot_turn_the_transistor_on_is_no_switch(tmp_path, parts, why):
+    an = analysis(tmp_path, parts)
+    assert an.high_sides() == {}, why
+    drive = find(run(tmp_path / "r", parts), "gate drive when on")
+    assert drive.status == FAIL and "gate at 0.00 V" in drive.value
+
+
+def test_the_cut_off_current_does_not_leave_through_the_diode(tmp_path):
+    # Off, the collector-base leakage has to come in at the base: against the diode.  Only the 47 kOhm from the base
+    # to the emitter carries it: 15 nA x 47 kOhm = 0.7 mV (the 100 kOhm behind the diode is not in parallel).
+    off = find(run(tmp_path, diode_board(r_be=True)), "Q1 SBC856B (q_il): off while its base is not pulled")
+    assert off.status == PASS
+    assert off.value.startswith("cut-off current up to 15 nA at 25 °C: 705 µV across R7 47 kΩ at the base")
+    assert "D1 blocks this current" in off.note
+    # and the 47 kOhm takes 0.82 V / 47 kOhm = 17.4 uA of the base drive: 167.3 - 17.4 = 150 uA
+    sat = find(run(tmp_path / "s", diode_board(r_be=True)), "Q1 SBC856B (q_il): saturation when on")
+    assert "base current 150 µA (R1 100 kΩ behind D1 BAT46W, 0.45 V, with VSW at 0 V): IC/IB = 0.47" in sat.value
+
+
+def test_a_base_with_nothing_but_the_diode_path_cannot_shed_its_cut_off_current(tmp_path):
+    # No resistor from the base to the emitter: the 15 nA comes through the emitter instead, times the current gain.
+    off = find(run(tmp_path, diode_board()), "Q1 SBC856B (q_il): off while its base is not pulled")
+    assert off.status == FAIL
+    assert off.value == (
+        "cut-off current up to 15 nA at 25 °C has no way out of the base but the base-emitter junction: D1 blocks it"
+    )
+    assert off.fix == "a resistor from the base to the emitter"

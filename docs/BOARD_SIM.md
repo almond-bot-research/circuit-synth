@@ -40,7 +40,15 @@ to a file. `--list` shows what there is to run.
   soft start, current limit, loop gain and load transients; they do not
   show ripple, switching spikes or sub-harmonic behaviour. Ripple comes
   from a separate deck in which the bench drives the switch node with a
-  rectangular voltage, open loop.
+  rectangular voltage, open loop. A limit on the current a converter takes
+  back from its output is a limit on the average inductor current: the
+  generic loop of `BuckModel` clamps its current command at
+  `negative_limit` and follows it; a model with a control law of its own
+  (`LM5148`: peak-current mode, where the command is a peak and the average
+  lies below it) holds the inductor current itself through
+  `BuckModel.spice_switch_node`, and the input current follows the
+  switch-node voltage. Read `cs sim models <part> -v` for what each limit is
+  taken from; where the data sheet names none, the model says so.
 - `cs sim channel` is an estimate from a stack-up table and lengths. It
   knows nothing of vias, stubs, connectors' real S-parameters, reference
   plane changes, or crosstalk.
@@ -180,6 +188,17 @@ base a resistor can pull below the emitter: `BC856B` and `MMBT5401`. A
 transistor whose base resistors all end on the emitter's own rail (or a copy
 of it behind a fuse or a ferrite) never turns on and is no switch.
 
+The base path is a resistor on the base net with the resistors in series
+with it (a net with nothing on it but two resistors joins them), or the same
+behind a rectifier diode whose anode is on the base net. The diode takes its
+forward voltage out of the base drive: `Diode.forward_max`, the data sheet's
+highest forward voltage at the lowest listed current at or above the one the
+path can carry. A diode the other way round, a zener, or a diode with no
+resistor behind it is no base path. The cut-off current flows into the base,
+against such a diode, so only the resistors directly on the base carry it;
+a base with nothing but the diode path fails "off while its base is not
+pulled".
+
 - `an.level` of the collector's net is the level with the transistor on:
   the rail less VCE(sat) at the low end, the rail at the high end. The
   resistors behind it are solved from there, so a gate on a divider behind
@@ -308,7 +327,12 @@ the part number or value in the netlist:
 
 - **pin data** (`PinSpec`): kind, supply, absolute maximum, thresholds,
   output levels, internal pulls, required decoupling; with the data sheet
-  table each comes from.
+  table each comes from. An internal pull-up (`pull="up:100k"`) ends on the
+  pin's `supply`: on that rail, or, where the supply pin is on no rail (a
+  supervisor fed from a divider), on the net the supply pin is on, whose
+  resistors then decide the level. It counts as the pull-up of an open-drain
+  net when that net has a level from a rail; a supply pin on ground or on a
+  net nothing sets gives none.
 - **calculations** (`facts`, `checks`): what the external parts configure.
 - **a SPICE model** (`spice`), with a `Fidelity` record: `kind`
   (behavioural, averaged, switching, vendor, data sheet fit), `captures`,

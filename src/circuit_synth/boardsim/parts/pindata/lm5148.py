@@ -291,7 +291,14 @@ PFM/SYNC pin (8.4.2)
 - Clock input: synchronises to +-20 % of the frequency programmed by RT, up to 2.5 MHz; RT is then ignored.
   Thresholds VPFM-LO 0.8 V and VPFM-HI 2.0 V; sync pulse width tSYNC-MIN 20 ns (min column) /
   250 ns (max column); sync range at RRT = 9.52 kohm 1.74 .. 2.7 MHz.
-- Diode emulation is always used during a pre-biased start-up.
+- Diode emulation is always used during a pre-biased start-up: "diode emulation is automatically engaged
+  to prevent reverse current flow during a prebias start-up. A gradual change from DCM to CCM operation
+  provides monotonic start-up performance."
+- Zero-cross comparator on the SW voltage (7.5, typ column only): VZC-SW -5.5 mV; VZC-DIS "zero-cross
+  threshold disable" 100 mV at "PFM/SYNC = 0 V, 1000 SW cycles after first HO pulse".
+- Not stated: a negative current limit for forced PWM; the shape of the change over those 1000 cycles;
+  whether the comparator is switched off after them or still acts at 100 mV; when the first HO pulse of a
+  pre-biased start-up comes; the mode while a clock is on the pin.
 
 Other
 - VIN shutdown current 2.3 / 3.8 uA; thermal shutdown 175 C typ, hysteresis 15 C.

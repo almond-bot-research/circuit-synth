@@ -520,6 +520,25 @@ class Analysis:
                 else:
                     rail = self.supply_rail(part, spec.supply) if spec.supply else None
                     if rail is None:
+                        # The supply pin is on no rail (on a divider, say): the pull-up ends on whatever net that
+                        # pin is on, and the resistors of that net decide the level.
+                        nets = {
+                            p.net
+                            for p in part.pins.values()
+                            if p.clean_name == spec.supply
+                        }
+                        end = nets.pop() if len(nets) == 1 else ""
+                        if (
+                            end
+                            and not Board.is_ground(end)
+                            and not Board.is_unconnected(end)
+                        ):
+                            add_edge(
+                                pin.net,
+                                end,
+                                ohms,
+                                f"{part.ref}.{pin.clean_name} internal",
+                            )
                         continue
                     if rail.net not in fixed:
                         fixed[rail.net] = Level(

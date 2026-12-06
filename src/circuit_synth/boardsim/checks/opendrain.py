@@ -115,7 +115,9 @@ def run(an: Analysis) -> list[Result]:
             f"{n_od} nets checked, {bad_od} without",
             "",
             src,
-            "A pull-up counts when a resistor or an internal pull connects the net to a rail.",
+            "A pull-up counts when a resistor or an internal pull connects the net to a rail. An internal pull-up ends on "
+            "the part's supply pin: where that pin is on no rail, on the net its supply pin is on, and it counts when "
+            "resistors connect that net to a rail.",
         )
     )
     out.append(

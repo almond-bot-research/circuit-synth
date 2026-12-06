@@ -936,6 +936,10 @@ class BuckModel(PartModel):
             1 / fsw
         )  # the duty cycle is updated once per switching period: a lag of a quarter period stands for that
         duty = self.spice_duty(part, deck, st, x, pvin, out, l_val, dcr, fsw, vout_nom)
+        r_sw = max(0.5 * (r_hs + r_ls), 1e-3)
+        v_sw, share = self.spice_switch_node(
+            part, deck, st, x, pvin, mid, l_val, dcr + r_sw, fsw
+        )
         deck.add(
             f"V{x}_sns {sw} {x}_swl 0",
             f"L{x} {x}_swl {x}_lr {l_val:.6g}",
@@ -944,11 +948,11 @@ class BuckModel(PartModel):
             f"R{x}_d {x}_dr {x}_d 1k",
             f"C{x}_d {x}_d 0 {ts / 4 / 1e3:.6g}",
             # Switch node: the duty cycle times the input behind the switch resistance; high impedance when off.
-            f"B{x}_sw 0 {sw} I = v({x}_run) > 0.5 ? (v({x}_d)*v({pvin}) - v({sw}))/{max(0.5 * (r_hs + r_ls), 1e-3):.6g} : 0",
+            f"B{x}_sw 0 {sw} I = v({x}_run) > 0.5 ? ({v_sw} - v({sw}))/{r_sw:.6g} : 0",
             f"D{x}_ls 0 {sw} {x}_body",
             f"D{x}_hs {sw} {pvin} {x}_body",
             # Input current: what the switch node delivers, at the duty cycle.
-            f"B{x}_in {pvin} 0 I = v({x}_run) > 0.5 ? v({x}_d)*i(V{x}_sns) : 0",
+            f"B{x}_in {pvin} 0 I = v({x}_run) > 0.5 ? {share}*i(V{x}_sns) : 0",
             f"R{x}_sw {sw} 0 1meg",
         )
         deck.model(f"{x}_body", "d(is=1e-11 n=1.05 rs=0.02)")
@@ -1078,6 +1082,35 @@ class BuckModel(PartModel):
         wc = 2 * math.pi * fsw / 5
         r = dcr + 0.5 * sum(self.stage_rds(st))
         return f"(v({out}) + i(V{x}_sns)*{r:.6g} + {l_val * wc:.6g}*(v({x}_ic) - i(V{x}_sns)))/max(v({vin}), 0.5)"
+
+    def spice_switch_node(
+        self,
+        part: Part,
+        deck: Any,
+        st: Stage,
+        x: str,
+        vin: str,
+        mid: str,
+        l_val: float,
+        r_series: float,
+        fsw: float,
+    ) -> tuple[str, str]:  # noqa: PLR0913
+        """Expressions of the switch node's average voltage and of the share of the inductor current the input carries.
+
+        Both follow the duty cycle: the node is at the input for that part
+        of the period and at ground for the rest, and the input carries
+        the inductor current while it is at the input.  That holds while
+        one of the two switches conducts all the time, which is forced
+        PWM, and it is how a model whose loop commands the average
+        current keeps that current within ``negative_limit``.
+
+        A model whose part switches both off when the current reverses
+        (a zero-cross comparator) overrides this: the node is then not at
+        ground for the rest of the period.  ``mid`` is the node on the far
+        side of the inductor and ``r_series`` the resistance between the
+        switch-node source and it (switches and winding).
+        """
+        return f"v({x}_d)*v({vin})", f"v({x}_d)"
 
     def forced_pwm(self, part: Part, board: Board) -> bool:
         """Whether the converter keeps switching at light load (and can then take current back from its output)."""

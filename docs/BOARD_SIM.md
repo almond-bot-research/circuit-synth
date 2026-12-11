@@ -137,9 +137,10 @@ reported, not guessed at:
 - `opendrain`: an input on a net with a pin of a part without a model (an
   MCU's output) is a `SKIP` ("driver may be a part without a model"), not
   a floating input.
-- A transistor's drain-source row is a `SKIP` when one of its nets has no
-  known level (a relay coil without a model in the drain), not a `PASS` at
-  0 V.
+- A transistor's drain-source row is a `SKIP` when one end is at 0 V and
+  the other has no known level (a relay coil without a model in the drain,
+  a converter's switching node), not a `PASS` at 0 V. With one end on a
+  rail, that rail still bounds it and the row says which net is unknown.
 - A rectifier diode without a model (two pins named `A` and `K` or `C`, not
   an LED) passes a rail to its cathode with a drop anywhere from 0 V to 1 V,
   so a diode OR with one unmodelled leg is not read as its other leg alone.
@@ -148,7 +149,9 @@ reported, not guessed at:
 - A rail fed by a diode OR with a leg whose source has no level gets a
   `SKIP` row "not every source is known": its range leaves that leg out.
 - An inductor on a converter's switching node (a pin named `SW`, `LX`,
-  `PH`, ...) is the power stage, not a link: the node gets no level.
+  `PH`, ...) is the power stage, not a link: the node gets no level (it was
+  read as a rail at the output voltage), and a low-side FET's drain on it is
+  not an open-drain output.
 
 `[rails.<net>]` gives a rail made by a part without a model, from its data
 sheet and the design (a fixed-output regulator's accuracy, a feedback

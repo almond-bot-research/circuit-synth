@@ -354,7 +354,7 @@ class Analysis:
             if not changed:
                 break
 
-    def _switch_node(self, net: str) -> bool:
+    def switch_node(self, net: str) -> bool:
         """A converter's switching node: a pin named SW, LX, PH ... of a part other than a passive."""
         for part, pin in self.board.on_net(net):
             if part.prefix in ("R", "C", "L", "FB", "TP", "J") or len(part.pins) <= 2:
@@ -447,7 +447,7 @@ class Analysis:
         if part.prefix in SERIES_PREFIXES:
             # An inductor on a converter's switching node is its power stage: the node switches, it is no rail.
             if part.prefix == "L" and any(
-                self._switch_node(p.net) for p in part.pins.values()
+                self.switch_node(p.net) for p in part.pins.values()
             ):
                 return False
             return True

@@ -19,6 +19,8 @@ def run(an: Analysis) -> list[Result]:
     for net in sorted(an.board.nets):
         if Board.is_ground(net) or Board.is_unconnected(net) or net in an.rails:
             continue
+        if an.switch_node(net):
+            continue  # a converter's switching node: a power stage drives it, it is no logic net
         use = an.use(net)
         level = an.level(net)
         if use.open_drain and not use.push_pull:

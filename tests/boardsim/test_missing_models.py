@@ -323,3 +323,48 @@ def test_an_input_next_to_a_part_without_a_model_is_not_called_floating(tmp_path
     row = find(got, "EN_B: input whose driver may be a part without a model")
     assert row.status == SKIP and "U12.GPIO18" in row.value
     assert "U12" in find(got, "parts without a model").value
+
+
+def test_a_low_side_fet_on_a_switching_node_is_no_open_drain_output(tmp_path):
+    # The carrier boards' discrete 12 V buck: once its switching node stopped being a "rail" at the
+    # output voltage, the low-side FET's drain read as an open-drain output without a pull-up.
+    parts = [
+        h.part(
+            "U3",
+            "CTRL",
+            "buck_12v.ctrl",
+            {"1": ("SW", "SW"), "2": ("VIN", "V24"), "3": ("GND", "GND")},
+            mpn="CTRL-1",
+        ),
+        h.part(
+            "Q4",
+            "BSS138P",
+            "buck_12v.q_ls",
+            {"1": ("G", "LO"), "2": ("S", "GND"), "3": ("D", "SW")},
+            mpn="BSS138P,215",
+        ),
+        h.part("L1", "10uH", "buck_12v.inductor", {"1": "SW", "2": "V12"}),
+        h.part("TP1", "TestPoint", "tp_sw", {"1": "SW"}),
+    ]
+    got = rows(tmp_path, parts, only="opendrain,config")
+    assert not [r for r in got if r.name.startswith("SW:")]
+    row = find(got, "Q4 BSS138P (buck_12v.q_ls): drain-source voltage")
+    assert row.status == SKIP and "switching node" in row.value
+
+
+def test_a_fet_with_one_end_on_a_rail_keeps_its_bound(tmp_path):
+    # Back-to-back input FETs: the common source has no level, the drain is on the input. The input's
+    # level still bounds the voltage across the FET, as before.
+    parts = [
+        h.part(
+            "Q1",
+            "BSS138P",
+            "fet_a",
+            {"1": ("G", "GATE"), "2": ("S", "SRC"), "3": ("D", "V24")},
+            mpn="BSS138P,215",
+        ),
+        h.resistor("R1", "1kΩ ±1%", "r_gate", "GATE", "SRC"),
+    ]
+    got = rows(tmp_path, parts, only="config")
+    row = find(got, "Q1 BSS138P (fet_a): drain-source voltage")
+    assert row.status == PASS and "29.5 V" in row.value and "SRC" in row.note

@@ -368,6 +368,32 @@ and checks it against the data sheet numbers it was written from; a check a
 model adds to `cs sim check` gets a case in `test_checks.py` with the fault
 it is there to find. New models belong here, not in a design.
 
+
+### Models from outside circuit-synth
+
+`cs sim` also loads part models kept elsewhere (a model repository such as
+Harvest's catalog, or a design's own folder): set `CS_SIM_MODEL_PATH` to one
+or more directories (`os.pathsep` separated), or call
+`circuit_synth.boardsim.parts.load_path(dir)`. Every `model.py` under such a
+directory is imported once, as the module `model` of a package made of its
+folder, so it can `from . import pins` a sibling pin-data module. It imports
+circuit-synth by absolute name:
+
+```python
+from circuit_synth.boardsim.parts.base import PartModel, PinSpec, register
+from . import pins
+
+@register
+class AC1234(PartModel):
+    name = "AC1234"
+    mpn = ("AC1234*",)
+    ...
+```
+
+Folders whose names start with `.` or `_` are skipped. The models that ship
+with circuit-synth are registered first and win when both match a part, so
+an external model never silently replaces a built-in one.
+
 ## `cs sim channel`: loss estimates before routing
 
 `sim/channels.toml` describes the stack-up and the channels:

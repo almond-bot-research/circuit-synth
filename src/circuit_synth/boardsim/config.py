@@ -52,6 +52,9 @@ class Config:
     i2c: dict[str, dict[str, Any]] = field(
         default_factory=dict
     )  # bus name -> {scl, sda, speed, trace_pf, ...}
+    rails: dict[str, dict[str, Any]] = field(
+        default_factory=dict
+    )  # net -> {min, nom, max, source, made_by, from, ...}: rails of parts without a model
     raw: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -68,6 +71,19 @@ class Config:
             if item.get("check") in (check, "*") and item.get("match", "") in text:
                 return item.get("reason", "waived")
         return None
+
+
+def _rails(path: Path, table: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """``[rails.<net>]``: what a part without a model makes, each with min, max and a source."""
+    for net, item in table.items():
+        missing = [k for k in ("min", "max", "source") if k not in item]
+        if missing:
+            raise ValueError(f"{path}: [rails.{net}] needs {', '.join(missing)}")
+        if float(item["min"]) > float(item.get("nom", item["min"])) or float(
+            item.get("nom", item["max"])
+        ) > float(item["max"]):
+            raise ValueError(f"{path}: [rails.{net}] needs min <= nom <= max")
+    return dict(table)
 
 
 def find(design_dir: str | Path) -> Path:
@@ -115,5 +131,6 @@ def load(design_dir: str | Path) -> Config:
         expect=raw.get("expect", {}),
         waive=list(raw.get("waive", [])),
         i2c=raw.get("i2c", {}),
+        rails=_rails(path, raw.get("rails", {})),
         raw=raw,
     )

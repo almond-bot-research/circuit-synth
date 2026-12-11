@@ -38,7 +38,8 @@ from ..results import FAIL, MARGIN, PASS, SKIP, STOPS, WARN, Result
 from . import check
 
 NAME = "domains"
-SEMICONDUCTOR_PREFIXES = ("U", "Q", "D", "Y", "J")
+# Parts whose pins need data to be checked (K: relay coils).
+SEMICONDUCTOR_PREFIXES = ("U", "Q", "D", "Y", "J", "K")
 HARD_OHMS = 1000.0  # a source stiffer than this can damage an unpowered pin
 
 
@@ -117,14 +118,14 @@ def _held(an: Analysis, net: str, own_index: int) -> float | None:
 def run(an: Analysis) -> list[Result]:
     out: list[Result] = []
     n_abs = bad_abs = n_logic = bad_logic = n_seq = bad_seq = n_iso = 0
-    no_data: dict[str, int] = {}
+    no_data: dict[str, list[str]] = {}
     cfg = an.config
     for part in an.board.populated():
         model = an.model(part)
         if model is None or not model.pins and not hasattr(model, "pin_spec_table"):
             if model is None and part.prefix in SEMICONDUCTOR_PREFIXES:
-                no_data[f"{part.value} ({part.mpn or 'no MPN'})"] = (
-                    no_data.get(f"{part.value} ({part.mpn or 'no MPN'})", 0) + 1
+                no_data.setdefault(f"{part.value} ({part.mpn or 'no MPN'})", []).append(
+                    part.ref
                 )
             if model is None:
                 continue
@@ -291,7 +292,10 @@ def run(an: Analysis) -> list[Result]:
                             held = _held(an, pin.net, own_index)
                             known = leak is not None
                             volts = leak * held if known and held is not None else None
-                            ok = volts is not None and volts <= max(rating_off, 0.0) + 1e-9
+                            ok = (
+                                volts is not None
+                                and volts <= max(rating_off, 0.0) + 1e-9
+                            )
                             if not ok:
                                 bad_seq += 1
                             if volts is not None:
@@ -390,8 +394,9 @@ def run(an: Analysis) -> list[Result]:
             )
         )
     if no_data:
-        listing = ", ".join(
-            f"{count}x {name}" for name, count in sorted(no_data.items())
+        listing = "; ".join(
+            f"{len(refs)}x {name}: {', '.join(refs)}"
+            for name, refs in sorted(no_data.items())
         )
         out.append(
             Result(
@@ -401,7 +406,8 @@ def run(an: Analysis) -> list[Result]:
                 listing,
                 "",
                 "",
-                "pins of these parts were not checked",
+                "pins of these parts were not checked (`cs sim models` lists the parts that have a model; "
+                "CS_SIM_MODEL_PATH adds models kept outside circuit-synth)",
             )
         )
     return out

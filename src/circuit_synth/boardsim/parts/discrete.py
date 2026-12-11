@@ -129,8 +129,24 @@ class Mosfet(PartModel):
 
         d, s, g = (top(next(iter(nets[k]))) for k in ("D", "S", "G"))
         who = f"{part.ref} {part.value} ({part.address})"
-        if "vds_max" in r and (d is not None or s is not None):
-            vds = max(d or 0.0, s or 0.0)
+        if "vds_max" in r and (d is None) != (s is None):
+            # One end has no known level: the other end alone says nothing about the voltage across the part.
+            unknown = next(iter(nets["D" if d is None else "S"]))
+            known = s if d is None else d
+            out.append(
+                Result(
+                    "",
+                    f"{who}: drain-source voltage",
+                    SKIP,
+                    f"the level of {unknown} is not known (the other end is up to {known:.1f} V)",
+                    f"<= {r['vds_max']:g} V",
+                    self.doc,
+                    "Nothing with a model or a board.toml entry sets that net (a relay coil or a load without a model, "
+                    "say), so the voltage across the transistor is not known.",
+                )
+            )
+        if "vds_max" in r and d is not None and s is not None:
+            vds = max(d, s)
             ok = vds <= r["vds_max"]
             out.append(
                 Result(
@@ -1084,9 +1100,11 @@ class Bjt(PartModel):
                     + (
                         ""
                         if ok
-                        else " Outside the data sheet's saturation test point: the lowest current gain still saturates the transistor, but the saturation voltage is not stated."
-                        if soft
-                        else " The transistor does not saturate: the level behind it is lower than the checks take it."
+                        else (
+                            " Outside the data sheet's saturation test point: the lowest current gain still saturates the transistor, but the saturation voltage is not stated."
+                            if soft
+                            else " The transistor does not saturate: the level behind it is lower than the checks take it."
+                        )
                     ),
                     "" if ok else MARGIN if soft else STOPS,
                     "" if ok else "a smaller base resistor",

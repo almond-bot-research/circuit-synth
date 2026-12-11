@@ -20,7 +20,7 @@ from click.testing import CliRunner
 from circuit_synth.boardsim import Analysis, Board, checks, load_config
 from circuit_synth.boardsim.parts import find as find_model
 from circuit_synth.boardsim.parts.pindata import tcan1042hgv
-from circuit_synth.boardsim.results import FAIL, INFO, PASS, WARN
+from circuit_synth.boardsim.results import FAIL, INFO, PASS, SKIP, WARN
 from circuit_synth.tools.cs_cli import cli
 
 from . import helpers as h
@@ -287,14 +287,24 @@ def test_the_net_rxd_drives_is_driven(tmp_path):
     assert "driver U1.RXD" in level.how and (level.vmin, level.vmax) == (3.135, 3.465)
     rows = checks.run(an).rows
     assert not [r for r in rows if "nothing driving" in r.name]
-    assert not [r for r in rows if r.status in (FAIL, WARN)]
+    # The file's board.toml also names V1V8, which this board does not have (a WARN of its own).
+    assert not [
+        r
+        for r in rows
+        if r.status in (FAIL, WARN) and not r.name.startswith("board.toml [")
+    ]
 
 
-def test_without_pin_data_the_same_net_floats(tmp_path):
-    """The finding the model removes: a transceiver the library does not know drives nothing."""
+def test_without_pin_data_the_net_is_not_decided(tmp_path):
+    """What the model decides: without it, the transceiver's RXD may or may not drive the net.
+
+    The input is not called floating (the part without a model may well be
+    its driver); the row names that part, so the missing model is plain.
+    """
     rows = run(tmp_path, board(value="XCVR", mpn="XCVR-1"), only="opendrain")
-    row = find(rows, "CAN_RX: input with nothing driving it")
-    assert row.status == FAIL and "U2.RXCAN" in row.value
+    assert not [r for r in rows if "nothing driving" in r.name]
+    row = find(rows, "CAN_RX: input whose driver may be a part without a model")
+    assert row.status == SKIP and "U2.RXCAN" in row.value and "U1.RXD" in row.value
 
 
 def test_open_txd_and_stb_pins_are_defined_by_their_pull_ups(tmp_path):

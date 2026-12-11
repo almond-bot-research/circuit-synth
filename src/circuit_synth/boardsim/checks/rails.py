@@ -2,9 +2,28 @@
 
 from __future__ import annotations
 
+import difflib
+
 from ..analysis import Analysis, power_pins
 from ..netlist import Board
-from ..results import FAIL, INFO, MARGIN, PASS, SKIP, STOPS, Result
+from ..results import FAIL, INFO, MARGIN, PASS, SKIP, STOPS, WARN, Result
+
+PASSIVE_PREFIXES = (
+    "R",
+    "C",
+    "L",
+    "FB",
+    "F",
+    "J",
+    "TP",
+    "H",
+    "M",
+    "MH",
+    "FID",
+    "SW",
+    "JP",
+    "LOGO",
+)
 from . import check
 
 NAME = "rails"
@@ -16,7 +35,7 @@ EPS = 1e-6  # volts: rounding of a limit that the rail meets exactly
     "rail voltages with tolerances against every supply pin's operating range and absolute maximum",
 )
 def run(an: Analysis) -> list[Result]:
-    out: list[Result] = []
+    out: list[Result] = _unknown_nets(an)
     for rail in an.rails.values():
         seq = f", group {rail.seq}" if rail.seq else ""
         out.append(
@@ -30,6 +49,20 @@ def run(an: Analysis) -> list[Result]:
                 f"{rail.origin}{seq}",
             )
         )
+        if rail.missing:
+            out.append(
+                Result(
+                    NAME,
+                    f"rail {rail.net}: not every source is known",
+                    SKIP,
+                    "also fed through " + ", ".join(rail.missing),
+                    "",
+                    "",
+                    "the level of these legs is not known (no model or input makes their net), so the range above "
+                    "leaves them out and may understate the rail's maximum",
+                )
+            )
+    out.extend(_stated(an))
     checked = bad = own = 0
     unknown: dict[str, list[str]] = {}
     for part in an.board.populated():
@@ -116,6 +149,7 @@ def run(an: Analysis) -> list[Result]:
                     )
                 )
     for net, pins in sorted(unknown.items()):
+        suspects = _unmodelled_on(an, net)
         out.append(
             Result(
                 NAME,
@@ -124,7 +158,13 @@ def run(an: Analysis) -> list[Result]:
                 ", ".join(pins[:8]) + (" ..." if len(pins) > 8 else ""),
                 "",
                 "",
-                "the voltage of this net is not known: no regulator model or input declares it",
+                "the voltage of this net is not known: no regulator model or input declares it"
+                + (
+                    f"; parts on it without a model: {', '.join(suspects)} "
+                    "(a model, or a [rails] entry in board.toml, would give it a level)"
+                    if suspects
+                    else ""
+                ),
             )
         )
     status = PASS if checked and not bad else (SKIP if not checked else FAIL)
@@ -140,4 +180,81 @@ def run(an: Analysis) -> list[Result]:
             "Rail range = regulator reference tolerance and feedback resistor tolerances from the netlist; load regulation, ripple and transients are not in this number.",
         )
     )
+    return out
+
+
+def _unmodelled_on(an: Analysis, net: str) -> list[str]:
+    """Active parts on a net that have no model: the likely makers of a rail nobody knows."""
+    # The net itself and the nets one series part away (a buck's output is behind its inductor).
+    nets = [net]
+    for part, _pin in an.board.on_net(net):
+        if part.prefix in ("L", "FB", "F", "D") and len(part.pins) == 2:
+            nets += [
+                p.net
+                for p in part.pins.values()
+                if p.net != net and not Board.is_ground(p.net)
+            ]
+    seen: list[str] = []
+    for part, _pin in [hit for n in nets for hit in an.board.on_net(n)]:
+        if part.prefix in PASSIVE_PREFIXES or part.dnp or an.model(part) is not None:
+            continue
+        label = f"{part.ref} {part.mpn or part.value}"
+        if label not in seen:
+            seen.append(label)
+    return seen
+
+
+def _stated(an: Analysis) -> list[Result]:
+    """Rails stated in board.toml: used as stated while no model makes them, compared with the model once one does."""
+    out: list[Result] = []
+    for net, item, rail in an.stated_vs_model:
+        lo, hi = float(item["min"]), float(item["max"])
+        ok = rail.vmin >= lo - EPS and rail.vmax <= hi + EPS
+        out.append(
+            Result(
+                NAME,
+                f"rail {net}: board.toml statement against the model of {rail.made_by or 'its source'}",
+                PASS if ok else FAIL,
+                f"model {rail.vmin:.3f} to {rail.vmax:.3f} V",
+                f"stated {lo:.3f} to {hi:.3f} V",
+                item.get("source", "board.toml"),
+                "The model is used; a statement that the model contradicts is wrong (or the design changed) "
+                "and should be corrected or removed from board.toml.",
+                "" if ok else MARGIN,
+            )
+        )
+    return out
+
+
+def _unknown_nets(an: Analysis) -> list[Result]:
+    """Nets that board.toml names and the netlist does not have: a typo would silently drop an input."""
+    cfg = an.config
+    if not cfg:
+        return []
+    named: list[tuple[str, str]] = [(f"[inputs.{n}]", n) for n in cfg.inputs]
+    named += [(f"[externals.{n}]", n) for n in cfg.externals]
+    named += [(f"[rails.{n}]", n) for n in cfg.rails]
+    named += [(f"[sequence.rails] {n}", n) for n in cfg.sequence_rails]
+    out: list[Result] = []
+    nets = an.board.nets
+    for where, net in named:
+        if net in nets:
+            continue
+        # The same name on a sheet ("V24" for "/V24") is the usual slip: whatever board.toml says is lost.
+        same = [n for n in nets if n.rsplit("/", 1)[-1] == net.rsplit("/", 1)[-1]]
+        near = same or difflib.get_close_matches(net, list(nets), n=3)
+        out.append(
+            Result(
+                NAME,
+                f"board.toml {where}",
+                FAIL if same else WARN,
+                "no such net in the netlist"
+                + (f"; did you mean {', '.join(near)}?" if near else ""),
+                "every net board.toml names is in the netlist",
+                str(cfg.path),
+                "Whatever board.toml says about this net is not used.",
+                STOPS if same else MARGIN,
+                "use the net name as the netlist has it (sheet-local nets carry their sheet path, /V24)",
+            )
+        )
     return out

@@ -71,13 +71,22 @@ def run(an: Analysis) -> list[Result]:
         model = an.model(maker) if maker else None
         facts = an.facts(maker) if maker else {}
         rated = facts.get("iout_max")
+        if (
+            rated is None
+            and model is None
+            and rail.stated
+            and "amps_max" in rail.stated
+        ):
+            rated = float(rail.stated["amps_max"])
         sources = sorted({src for _n, _a, _p, src in direct.get(net, []) if src})
         src_text = "; ".join(sources)
         # The amps are the worst case: a converter on this rail draws its power at the rail's lowest voltage
         # (Analysis.load), so that is the voltage the watts are quoted at.
         value = f"{sus:.2f} A sustained, {peak:.2f} A peak ({sus * rail.vmin:.1f} W / {peak * rail.vmin:.1f} W at {rail.vmin:.3g} V, the rail's lowest)"
         if rail.origin.startswith("input"):
-            limit = cfg.inputs[net].get("amps_max")
+            # An input from board.toml, or a supply from outside ([externals] with supply = true, USB VBUS).
+            given = cfg.inputs.get(net, {})
+            limit = given.get("amps_max")
             vmin = rail.vmin
             value = f"{sus:.2f} A sustained, {peak:.2f} A peak at {vmin:.3g} V ({sus * vmin:.0f} W / {peak * vmin:.0f} W)"
             if limit is None:
@@ -101,7 +110,7 @@ def run(an: Analysis) -> list[Result]:
                         PASS if ok else FAIL,
                         value,
                         f"<= {float(limit):.3g} A sustained",
-                        cfg.inputs[net].get("amps_source", "board.toml"),
+                        given.get("amps_source", "board.toml"),
                         detail,
                         "" if ok else STOPS,
                     )
@@ -120,7 +129,15 @@ def run(an: Analysis) -> list[Result]:
                 )
             )
             continue
-        doc = model.doc if model else ""
+        doc = (
+            model.doc
+            if model
+            else (
+                rail.stated.get("amps_source", rail.stated.get("source", ""))
+                if rail.stated
+                else ""
+            )
+        )
         if rated is not None:
             ok = sus <= rated
             tight = ok and sus > 0.8 * rated

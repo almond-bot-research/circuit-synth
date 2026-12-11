@@ -368,3 +368,15 @@ def test_a_fet_with_one_end_on_a_rail_keeps_its_bound(tmp_path):
     got = rows(tmp_path, parts, only="config")
     row = find(got, "Q1 BSS138P (fet_a): drain-source voltage")
     assert row.status == PASS and "29.5 V" in row.value and "SRC" in row.note
+
+
+
+@pytest.mark.parametrize(
+    "figure, slack",
+    [(5.501, 0.0005), ("5.5014", 0.00005), (19.95, 1e-6), (30, 1e-6), (5.5, 1e-6)],
+)
+def test_a_statement_agrees_with_the_model_to_the_millivolt_it_is_written_with(figure, slack):
+    # Before: a model at 5.5014 V failed a statement of 5.501 V written from the same data sheet figures.
+    from circuit_synth.boardsim.checks.rails import _half_digit
+
+    assert _half_digit(figure) == pytest.approx(slack)

@@ -204,12 +204,23 @@ def _unmodelled_on(an: Analysis, net: str) -> list[str]:
     return seen
 
 
+def _half_digit(value: object) -> float:
+    """Half a unit in the last decimal a board.toml figure is written with, for figures written to the
+    millivolt or finer (5.501 -> 0.0005 V, 5.5014 -> 0.00005 V); a coarser figure (19.95, 30) is taken
+    as exact, so a whole-volt statement never gets half a volt of slack."""
+    text = repr(float(value)) if not isinstance(value, str) else value
+    decimals = len(text.partition(".")[2].rstrip("0")) if "." in text and "e" not in text.lower() else 0
+    return max(EPS, 0.5 * 10.0**-decimals) if decimals >= 3 else EPS
+
+
 def _stated(an: Analysis) -> list[Result]:
     """Rails stated in board.toml: used as stated while no model makes them, compared with the model once one does."""
     out: list[Result] = []
     for net, item, rail in an.stated_vs_model:
         lo, hi = float(item["min"]), float(item["max"])
-        ok = rail.vmin >= lo - EPS and rail.vmax <= hi + EPS
+        # A statement is written to some number of decimals ("5.501"): the model agrees with it when it
+        # rounds to the same figure, so 5.5014 V meets a stated 5.501 V.
+        ok = rail.vmin >= lo - _half_digit(item["min"]) and rail.vmax <= hi + _half_digit(item["max"])
         out.append(
             Result(
                 NAME,

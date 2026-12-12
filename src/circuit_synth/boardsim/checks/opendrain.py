@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from ..analysis import Analysis
 from ..netlist import Board
-from ..results import FAIL, MARGIN, PASS, STOPS, WARN, Result
+from ..results import FAIL, MARGIN, PASS, SKIP, STOPS, WARN, Result
 from . import check
 
 NAME = "opendrain"
@@ -15,10 +15,12 @@ NAME = "opendrain"
 )
 def run(an: Analysis) -> list[Result]:
     out: list[Result] = []
-    n_od = bad_od = n_in = bad_in = n_sink = bad_sink = 0
+    n_od = bad_od = n_in = bad_in = n_sink = bad_sink = unsure = 0
     for net in sorted(an.board.nets):
         if Board.is_ground(net) or Board.is_unconnected(net) or net in an.rails:
             continue
+        if an.switch_node(net):
+            continue  # a converter's switching node: a power stage drives it, it is no logic net
         use = an.use(net)
         level = an.level(net)
         if use.open_drain and not use.push_pull:
@@ -90,10 +92,30 @@ def run(an: Analysis) -> list[Result]:
             # Inputs with no driver at all: fine when a resistor (or internal pull) sets the level.
             n_in += 1
             if level is None:
-                bad_in += 1
                 pins = ", ".join(
                     f"{p.ref}.{pin.clean_name}" for p, pin, _ in use.readers
                 )
+                # A pin of a part without a model may well be the driver (an MCU's output): not knowable here.
+                maybe = [
+                    f"{p.ref}.{pin.clean_name}"
+                    for p, pin in use.unknown
+                    if p.prefix not in ("D", "Q") and an.model(p) is None
+                ]
+                if maybe:
+                    unsure += 1
+                    out.append(
+                        Result(
+                            NAME,
+                            f"{net}: input whose driver may be a part without a model",
+                            SKIP,
+                            f"{pins}; on the net: {', '.join(maybe)}",
+                            "a driver, a pull resistor or an internal pull",
+                            "",
+                            "the pins of a part without a model are not known to drive or not: a model of it would decide",
+                        )
+                    )
+                    continue
+                bad_in += 1
                 out.append(
                     Result(
                         NAME,
@@ -136,7 +158,12 @@ def run(an: Analysis) -> list[Result]:
             NAME,
             "inputs without a driver have a defined level",
             PASS if not bad_in else FAIL,
-            f"{n_in} nets checked, {bad_in} floating",
+            f"{n_in} nets checked, {bad_in} floating"
+            + (
+                f", {unsure} with a part without a model on them (not decided)"
+                if unsure
+                else ""
+            ),
             "",
             src,
             "Inputs on nets that go to a connector or test point count as driven.",

@@ -29,11 +29,11 @@ from .parts import find
 from .parts.base import (
     DRIVES_HIGH,
     GND,
-    HighSide,
     NC,
     PASSIVE,
     POWER_IN,
     POWER_OUT,
+    HighSide,
     PartModel,
     PinSpec,
     RailOut,
@@ -44,6 +44,14 @@ from .values import try_of
 
 SERIES_PREFIXES = ("L", "FB", "F", "JP")  # parts a rail passes through unchanged
 LINK_OHMS = 1.0  # resistors up to this value are links, not pulls
+# Pin names of a converter's switching node: an inductor on such a net is a power stage, not a link.
+SWITCH_NODE_PINS = frozenset(
+    {"SW", "SW1", "SW2", "LX", "LX1", "LX2", "PH", "VSW", "VREG_LX"}
+)
+ANODE_PINS = frozenset({"A", "ANODE"})
+CATHODE_PINS = frozenset({"K", "C", "KA", "CATHODE"})
+# A rectifier without a model: the forward drop the analysis assumes, (lowest, nominal, highest) volts.
+BARE_DIODE_DROP = (0.0, 0.5, 1.0)
 
 
 @dataclass
@@ -59,6 +67,10 @@ class Rail:
     made_by: str = ""  # reference of the regulator or switch
     seq: str = ""  # sequencing group
     current_limit: tuple[float, float, float] | None = None
+    # Paths into this net whose source level is not known (a diode OR with an unknown leg): "D7 from NET".
+    missing: list[str] = field(default_factory=list)
+    # Set for a rail stated in board.toml ([rails.<net>]) because the part that makes it has no model.
+    stated: dict[str, Any] | None = None
 
     def at(self, how: str) -> float:
         return {"min": self.vmin, "nom": self.vnom, "max": self.vmax}[how]
@@ -90,7 +102,9 @@ class Source:
     rail: str  # the rail (or a part's internal rail)
     ohms: float  # source resistance; a push-pull driver counts as 50 ohms, a transistor switch as its drop over its current
     text: str
-    group: str = ""  # sequencing group from which it drives, when that is not the rail's own
+    group: str = (
+        ""  # sequencing group from which it drives, when that is not the rail's own
+    )
     via: tuple[
         tuple[Part, SwitchPath], ...
     ] = ()  # switch channels between the net and the source, nearest first
@@ -140,6 +154,8 @@ class Analysis:
         self.across: dict[frozenset[str], tuple[float, str]] = (
             {}
         )  # two nets -> (highest voltage between them, why)
+        # Rails stated in board.toml that a part model makes after all: (net, statement, the model's rail).
+        self.stated_vs_model: list[tuple[str, dict[str, Any], Rail]] = []
         self._find_rails()
 
     # ------------------------------------------------------------ parts
@@ -206,6 +222,13 @@ class Analysis:
             return True
         if old.origin.startswith("input"):
             return False
+        if old.stated is not None:
+            # A model makes what board.toml stated: the model wins, the statement is compared with it.
+            makers.discard(old.made_by or "board.toml")
+            makers.add(made_by)
+            self.rails[out.net] = new
+            self.stated_vs_model.append((out.net, old.stated, new))
+            return True
         # Two sources on one net (a diode OR): the higher one wins at every corner and carries the load.
         makers.add(made_by)
         first = new if new.vnom > old.vnom else old
@@ -225,6 +248,8 @@ class Analysis:
     def _find_rails(self) -> None:
         if self.config:
             for net, item in self.config.inputs.items():
+                if net not in self.board.nets:
+                    continue  # a name the netlist does not have: the rails check reports it
                 self.rails[net] = Rail(
                     net,
                     float(item["min"]),
@@ -244,6 +269,45 @@ class Analysis:
                         f"input from outside: {ext.source}",
                         seq=ext.seq,
                     )
+        self._propagate()
+        if self.config and self.config.rails:
+            # Rails made by parts without a model, as board.toml states them: only where no model made the net.
+            added = False
+            for net, item in self.config.rails.items():
+                if net in self.rails:
+                    if self.rails[net].stated is None:
+                        self.stated_vs_model.append((net, item, self.rails[net]))
+                    continue
+                if net not in self.board.nets:
+                    continue
+                self.rails[net] = self._stated_rail(net, item)
+                self._makers.setdefault(net, set()).add(
+                    item.get("made_by", "") or "board.toml"
+                )
+                added = True
+            if added:
+                self._propagate()
+        self._find_missing_legs()
+
+    def _stated_rail(self, net: str, item: dict[str, Any]) -> Rail:
+        maker = item.get("made_by", "")
+        part = self.board.parts.get(maker) if maker else None
+        who = f" (no model of {maker} {part.mpn or part.value})" if part else ""
+        rated = item.get("amps_max")
+        return Rail(
+            net,
+            float(item["min"]),
+            float(item.get("nom", (float(item["min"]) + float(item["max"])) / 2)),
+            float(item["max"]),
+            f"stated in board.toml{who}: {item.get('source', '')}",
+            item.get("from") or None,
+            maker,
+            self._seq_of(net, item.get("from")),
+            None,
+            stated=dict(item),
+        )
+
+    def _propagate(self) -> None:
         for _ in range(12):
             changed = False
             for part in self.board.populated():
@@ -263,6 +327,9 @@ class Analysis:
                         if net not in self.declared and not Board.is_ground(net):
                             self.declared[net] = (lo, hi, f"{part.ref} {why}")
                             changed = True
+                else:
+                    for out in self._bare_rectifier_rails(part):
+                        changed |= self._add_rail(out, part.ref)
                 if self._is_link(part):
                     a, b = (pin.net for pin in part.pins.values())
                     for src, dst in ((a, b), (b, a)):
@@ -287,11 +354,102 @@ class Analysis:
             if not changed:
                 break
 
+    def switch_node(self, net: str) -> bool:
+        """A converter's switching node: a pin named SW, LX, PH ... of a part other than a passive."""
+        for part, pin in self.board.on_net(net):
+            if part.prefix in ("R", "C", "L", "FB", "TP", "J") or len(part.pins) <= 2:
+                continue
+            if pin.clean_name.upper() in SWITCH_NODE_PINS:
+                return True
+        return False
+
+    @staticmethod
+    def _rectifier_pins(part: Part) -> tuple[str, str] | None:
+        """(anode net, cathode net) of a two-terminal diode whose pins are named A and K (or C)."""
+        if part.prefix != "D" or len(part.pins) != 2:
+            return None
+        text = f"{part.value} {part.mpn} {part.description} {part.footprint}".upper()
+        if "LED" in text:
+            return None
+        anode = [
+            p.net for p in part.pins.values() if p.clean_name.upper() in ANODE_PINS
+        ]
+        cathode = [
+            p.net for p in part.pins.values() if p.clean_name.upper() in CATHODE_PINS
+        ]
+        if len(anode) != 1 or len(cathode) != 1 or anode[0] == cathode[0]:
+            return None
+        return anode[0], cathode[0]
+
+    def _across_another_part(self, part: Part, a_net: str, b_net: str) -> bool:
+        """Another part has pins on both nets: the diode is a clamp across it (a relay coil's flyback), no supply path."""
+        on_a = {p.ref for p, _pin in self.board.on_net(a_net) if p.ref != part.ref}
+        on_b = {p.ref for p, _pin in self.board.on_net(b_net) if p.ref != part.ref}
+        return bool(on_a & on_b)
+
+    def _bare_rectifier_rails(self, part: Part) -> list[RailOut]:
+        """A diode without a model with its anode on a rail: its cathode net is the rail less an unknown drop.
+
+        The drop is taken as anything from 0 V to 1 V (BARE_DIODE_DROP), which
+        covers a Schottky or a silicon rectifier at its rated current.  Without
+        this a diode OR with one unmodelled leg would read as the other leg
+        alone.
+        """
+        pins = self._rectifier_pins(part)
+        if pins is None:
+            return []
+        a_net, k_net = pins
+        src = self.rails.get(a_net)
+        if (
+            src is None
+            or self._across_another_part(part, a_net, k_net)
+            or Board.is_ground(a_net)
+            or Board.is_ground(k_net)
+            or Board.is_unconnected(k_net)
+            or k_net in self.config_inputs()
+        ):
+            return []
+        lo, nom, hi = BARE_DIODE_DROP
+        name = part.mpn or part.value
+        return [
+            RailOut(
+                k_net,
+                src.vmin - hi,
+                src.vnom - nom,
+                src.vmax - lo,
+                a_net,
+                f"{a_net} through {part.ref} ({name}, no model: forward drop taken as {lo:g} to {hi:g} V)",
+            )
+        ]
+
+    def _find_missing_legs(self) -> None:
+        """Note the legs of a diode OR whose source has no known level: the rail's range leaves them out."""
+        for part in self.board.populated():
+            pins = self._rectifier_pins(part)
+            if pins is None:
+                continue
+            a_net, k_net = pins
+            rail = self.rails.get(k_net)
+            if rail is None or rail.origin.startswith("input"):
+                continue
+            if a_net in self.rails or a_net in self.declared or Board.is_ground(a_net):
+                continue
+            if Board.is_unconnected(a_net) or self._across_another_part(
+                part, a_net, k_net
+            ):
+                continue
+            rail.missing.append(f"{part.ref} ({part.mpn or part.value}) from {a_net}")
+
     def _is_link(self, part: Part) -> bool:
         """A two-terminal part that a DC voltage passes through unchanged."""
         if len(part.pins) != 2 or len(part.nets()) != 2:
             return False
         if part.prefix in SERIES_PREFIXES:
+            # An inductor on a converter's switching node is its power stage: the node switches, it is no rail.
+            if part.prefix == "L" and any(
+                self.switch_node(p.net) for p in part.pins.values()
+            ):
+                return False
             return True
         if part.prefix == "R":
             val = try_of(part)
@@ -576,7 +734,10 @@ class Analysis:
                 for n in seen:
                     lev = off.get(n)
                     before = self._off.get(n, (None, []))[1]
-                    self._off[n] = (lev.vmax if lev is not None else None, before + items)
+                    self._off[n] = (
+                        lev.vmax if lev is not None else None,
+                        before + items,
+                    )
         for net, lev in fixed.items():
             levels[net] = lev
         self._levels = levels
@@ -756,9 +917,14 @@ class Analysis:
                 c_sus, c_peak = self.load(child.net, _depth + 1)
                 part = self.board.parts.get(child.made_by)
                 model = self.model(part) if part else None
+                efficiency = None
                 if model is not None and model.conversion == "switching":
+                    efficiency = model.efficiency
+                elif model is None and child.stated and child.stated.get("efficiency"):
+                    efficiency = float(child.stated["efficiency"])
+                if efficiency is not None:
                     vin = self.rails[net].vmin
-                    scale = child.vmax / (model.efficiency * vin) if vin > 0 else 0.0
+                    scale = child.vmax / (efficiency * vin) if vin > 0 else 0.0
                     sus += c_sus * scale
                     peak += c_peak * scale
                 else:
@@ -921,7 +1087,9 @@ class Analysis:
             else:
                 out.append(
                     Source(
-                        rail.net, 50.0, f"driver {part.ref}.{pin.clean_name} on {rail.net}"
+                        rail.net,
+                        50.0,
+                        f"driver {part.ref}.{pin.clean_name} on {rail.net}",
                     )
                 )
         for part, hs in self.high_sides().get(net, []):
@@ -961,7 +1129,10 @@ class Analysis:
         return order[index] if index < len(order) else "never"
 
     def on_from(
-        self, part: Part, path: SwitchPath, _busy: frozenset[tuple[str, str]] = frozenset()
+        self,
+        part: Part,
+        path: SwitchPath,
+        _busy: frozenset[tuple[str, str]] = frozenset(),
     ) -> tuple[int, str]:
         """From which sequencing group a switch channel can be on: (position of the group, why).
 
@@ -980,9 +1151,11 @@ class Analysis:
         rail = self.supply_rail(part, path.supply) if path.supply else None
         supply_index = cfg.group_index(rail.seq) if rail is not None else -1
         why = [
-            f"supply {rail.net} in group {rail.seq or self.group_name(-1)}"
-            if rail is not None
-            else f"supply pin {path.supply} is on no known rail"
+            (
+                f"supply {rail.net} in group {rail.seq or self.group_name(-1)}"
+                if rail is not None
+                else f"supply pin {path.supply} is on no known rail"
+            )
         ]
         enable_index = -1
         if path.enable is not None and path.enable_high:

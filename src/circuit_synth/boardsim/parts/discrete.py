@@ -129,8 +129,34 @@ class Mosfet(PartModel):
 
         d, s, g = (top(next(iter(nets[k]))) for k in ("D", "S", "G"))
         who = f"{part.ref} {part.value} ({part.address})"
-        if "vds_max" in r and (d is not None or s is not None):
+        d_net, s_net = next(iter(nets["D"])), next(iter(nets["S"]))
+        if "vds_max" in r and (
+            (d is None and s is not None and s <= 0.0)
+            or (s is None and d is not None and d <= 0.0)
+        ):
+            # One end is at 0 V and the other has no known level (a relay coil without a model in the drain):
+            # nothing is known about the voltage across the transistor.
+            unknown = d_net if d is None else s_net
+            what = (
+                "a converter's switching node: it swings up to the converter's input"
+                if an.switch_node(unknown)
+                else "not known"
+            )
+            out.append(
+                Result(
+                    "",
+                    f"{who}: drain-source voltage",
+                    SKIP,
+                    f"the level of {unknown} is {what} (the other end is at 0 V)",
+                    f"<= {r['vds_max']:g} V",
+                    self.doc,
+                    "Nothing with a model or a board.toml entry sets that net (a relay coil or a load without a "
+                    "model, say), so the voltage across the transistor is not known.",
+                )
+            )
+        elif "vds_max" in r and (d is not None or s is not None):
             vds = max(d or 0.0, s or 0.0)
+            unknown = [n for n, v in ((d_net, d), (s_net, s)) if v is None]
             ok = vds <= r["vds_max"]
             out.append(
                 Result(
@@ -140,7 +166,12 @@ class Mosfet(PartModel):
                     f"up to {vds:.1f} V (highest DC level on drain or source)",
                     f"<= {r['vds_max']:g} V",
                     self.doc,
-                    "DC levels only: clamp voltages during surges are in the input-protection simulation.",
+                    "DC levels only: clamp voltages during surges are in the input-protection simulation."
+                    + (
+                        f" The level of {unknown[0]} is not known; it is taken to stay below the other end's."
+                        if unknown
+                        else ""
+                    ),
                     "" if ok else STOPS,
                 )
             )
@@ -1084,9 +1115,11 @@ class Bjt(PartModel):
                     + (
                         ""
                         if ok
-                        else " Outside the data sheet's saturation test point: the lowest current gain still saturates the transistor, but the saturation voltage is not stated."
-                        if soft
-                        else " The transistor does not saturate: the level behind it is lower than the checks take it."
+                        else (
+                            " Outside the data sheet's saturation test point: the lowest current gain still saturates the transistor, but the saturation voltage is not stated."
+                            if soft
+                            else " The transistor does not saturate: the level behind it is lower than the checks take it."
+                        )
                     ),
                     "" if ok else MARGIN if soft else STOPS,
                     "" if ok else "a smaller base resistor",
